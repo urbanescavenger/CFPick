@@ -661,6 +661,8 @@ function save_workers(cur, workers) {
 		let ip_list = clean_text(item.ip_list, 16);
 		let ddns_domain = replace(
 			replace(clean_text(item.ddns_domain, 253), /。/, '.'), /\.+$/, '');
+		let probe_url = clean_text(item.probe_url, 512);
+		let download_url = clean_text(item.download_url, 512);
 
 		if (node == '')
 			continue;
@@ -674,6 +676,12 @@ function save_workers(cur, workers) {
 		if (ddns_domain != '' && !match(ddns_domain, /^[A-Za-z0-9][A-Za-z0-9.-]*$/))
 			return 'worker DDNS 域名无效';
 
+		if (probe_url != '' && !match(probe_url, /^https?:\/\//))
+			return 'worker 探测 URL 无效';
+
+		if (download_url != '' && !match(download_url, /^https?:\/\//))
+			return 'worker 下载 URL 无效';
+
 		let name;
 
 		if (used < length(existing))
@@ -684,6 +692,8 @@ function save_workers(cur, workers) {
 		cur.set(CONFIG, name, 'node', node);
 		cur.set(CONFIG, name, 'ip_list', ip_list);
 		cur.set(CONFIG, name, 'ddns_domain', ddns_domain);
+		cur.set(CONFIG, name, 'probe_url', probe_url);
+		cur.set(CONFIG, name, 'download_url', download_url);
 		used++;
 	}
 
@@ -737,7 +747,9 @@ function read_config() {
 			name: section['.name'] || '',
 			node: section.node || '',
 			ip_list: section.ip_list || '',
-			ddns_domain: section.ddns_domain || ''
+			ddns_domain: section.ddns_domain || '',
+			probe_url: section.probe_url || '',
+			download_url: section.download_url || ''
 		});
 	});
 

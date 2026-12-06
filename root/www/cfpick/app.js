@@ -1256,6 +1256,8 @@
 				node: id,
 				ip_list: worker.ip_list || '',
 				ddns_domain: worker.ddns_domain || '',
+				probe_url: worker.probe_url || '',
+				download_url: worker.download_url || '',
 			});
 		});
 		return list;
@@ -1369,6 +1371,26 @@
 			ddnsCell.appendChild(ddnsInput);
 			tr.appendChild(ddnsCell);
 
+			const probeCell = document.createElement('td');
+			const probeInput = document.createElement('input');
+			probeInput.type = 'text';
+			probeInput.value = worker.probe_url || '';
+			probeInput.placeholder = '留空 = 全局探测 URL';
+			probeInput.spellcheck = false;
+			probeInput.addEventListener('input', () => { worker.probe_url = probeInput.value.trim(); });
+			probeCell.appendChild(probeInput);
+			tr.appendChild(probeCell);
+
+			const dlCell = document.createElement('td');
+			const dlInput = document.createElement('input');
+			dlInput.type = 'text';
+			dlInput.value = worker.download_url || '';
+			dlInput.placeholder = '留空 = 全局下载 URL';
+			dlInput.spellcheck = false;
+			dlInput.addEventListener('input', () => { worker.download_url = dlInput.value.trim(); });
+			dlCell.appendChild(dlInput);
+			tr.appendChild(dlCell);
+
 			const actionCell = document.createElement('td');
 			const actions = document.createElement('div');
 			actions.className = 'row-actions';
@@ -1407,7 +1429,7 @@
 
 	function addWorker() {
 		if (!state.config.workers) state.config.workers = [];
-		state.config.workers.push({ node: '', ip_list: '', ddns_domain: '' });
+		state.config.workers.push({ node: '', ip_list: '', ddns_domain: '', probe_url: '', download_url: '' });
 		renderNodes();
 	}
 
@@ -2235,6 +2257,8 @@
 		check('download_enabled', g.download_test_enabled);
 		set('download_count', g.download_test_count);
 		set('download_size', g.download_test_size);
+		const dlUrl = g.download_test_url || '';
+		set('download_url', /^https:\/\/speed\.cloudflare\.com\/__down/.test(dlUrl) ? '' : dlUrl);
 		set('download_time', g.download_test_time);
 		check('iterate_enabled', g.iterate_enabled);
 		set('iterate_minutes', g.iterate_minutes);
@@ -2313,6 +2337,7 @@
 				download_test_enabled: check('download_enabled'),
 				download_test_count: integer('download_count', 5, 1, 10),
 				download_test_size: integer('download_size', 999999, 16384, 999999),
+				download_test_url: text('download_url'),
 				download_test_time: integer('download_time', 10, 1, 60),
 				iterate_enabled: check('iterate_enabled'),
 				iterate_minutes: integer('iterate_minutes', 30, 1, 10080),
@@ -2349,6 +2374,8 @@
 					node: String(item.node).trim(),
 					ip_list: item.ip_list || '',
 					ddns_domain: String(item.ddns_domain || '').trim(),
+					probe_url: String(item.probe_url || '').trim(),
+					download_url: String(item.download_url || '').trim(),
 				})),
 			servers: collectServers(),
 		};
