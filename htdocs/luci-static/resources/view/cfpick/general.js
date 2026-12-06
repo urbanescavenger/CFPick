@@ -513,6 +513,7 @@ return view.extend({
 		o.value('https://speed.cloudflare.com/__down?bytes=1', 'Cloudflare');
 		o.value('https://connect.rom.miui.com/generate_204', 'MIUI (CN)');
 		o.value('https://connectivitycheck.platform.hicloud.com/generate_204', 'HiCloud (CN)');
+		o.value('http://127.0.0.1:18088/204', 'LOCAL');
 		o.rmempty = false;
 
 		o = s.taboption('basic', form.Value, 'node_test_count', _('Max IPs to test'),
@@ -566,6 +567,11 @@ return view.extend({
 		o = s.taboption('basic', form.Value, 'download_test_url', _('Download URL (blank = Cloudflare)'),
 			_('Custom download source. Leave blank to use the built-in Cloudflare endpoint sized by the setting above. When set, it is used directly and the Ookla auto-probe is skipped.'));
 		o.datatype = 'string';
+		o.value('', _('Cloudflare (default)'));
+		o.value('https://cachefly.cachefly.net/10mb.test', 'Cachefly 10MB');
+		o.value('https://proof.ovh.net/files/10Mb.dat', 'OVH 10MB');
+		o.value('https://speed.hetzner.de/10MB.bin', 'Hetzner 10MB');
+		o.value('http://127.0.0.1:18088/cfdown.bin', 'LOCAL');
 		o.depends('download_test_enabled', '1');
 		o.rmempty = true;
 
