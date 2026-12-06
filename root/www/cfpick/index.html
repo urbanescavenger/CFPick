@@ -7,7 +7,7 @@
 <link rel="icon" type="image/svg+xml" href="favicon.svg?v=1.0.12">
 <link rel="icon" href="favicon.ico?v=1.0.12" sizes="any">
 <meta name="theme-color" content="#2563eb">
-<link rel="stylesheet" href="style.css?v=1.0.39">
+<link rel="stylesheet" href="style.css?v=1.0.40">
 </head>
 <body>
 <header class="topbar">
@@ -406,6 +406,10 @@
           <label>新密码 <input id="auth-new" type="password" autocomplete="new-password"></label>
           <label>确认新密码 <input id="auth-confirm-new" type="password" autocomplete="new-password"></label>
         </div>
+        <div class="grid three">
+          <label class="check"><input id="web_auth_enabled" type="checkbox"> 操作台需要密码登录</label>
+        </div>
+        <p class="muted">关闭后不再要求登录，任何能访问此端口的人都能操作；仅建议在可信内网或带鉴权的反向代理后关闭。</p>
         <p class="muted">密码只保存在路由器的 UCI 配置中（加盐 SHA-256），修改后需要重新登录。</p>
         <button type="button" class="btn" id="btn-password">修改密码</button>
       </div>
@@ -652,6 +656,6 @@
 
 <div id="toast" class="toast hidden"></div>
 
-<script src="app.js?v=1.0.39"></script>
+<script src="app.js?v=1.0.40"></script>
 </body>
 </html>

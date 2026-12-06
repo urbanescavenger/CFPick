@@ -2276,6 +2276,7 @@
 		check('ddns_proxied', g.ddns_proxied);
 		set('web_listen', g.web_bind || '0.0.0.0');
 		set('web_port', g.web_port || '17544');
+		check('web_auth_enabled', g.web_auth_enabled !== '0');
 		updateFieldVisibility();
 		// The add form starts with no selection (= all workers) after a reload.
 		mountNodePicker('cron-add-nodes', []);
@@ -2360,6 +2361,7 @@
 				node_test_node: text('cfg-test-node'),
 				web_bind: text('web_listen') || '0.0.0.0',
 				web_port: integer('web_port', 17544, 1, 65535),
+				web_auth_enabled: check('web_auth_enabled'),
 			},
 			ip_lists: ((state.config && state.config.ip_lists) || []).slice(0, 5).map((item) => ({
 				enabled: !!item.enabled,

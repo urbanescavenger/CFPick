@@ -653,6 +653,11 @@ return view.extend({
 		o.default = 'admin';
 		o.rmempty = false;
 
+		o = s.taboption('web', form.Flag, 'web_auth_enabled', _('Require password'),
+			_('When enabled the console asks for the admin password. Disable only on a trusted LAN or behind an authenticating reverse proxy.'));
+		o.default = '1';
+		o.rmempty = false;
+
 		o = s.taboption('web', form.Button, '_web_open', _('Open console'),
 			_('The console listens on its own port. On first use it asks you to create the admin password. For remote access use a VPN or a TLS reverse proxy; do not expose the plain HTTP port to the internet.'));
 		o.onclick = function() {
