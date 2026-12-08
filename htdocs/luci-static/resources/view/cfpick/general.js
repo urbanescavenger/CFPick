@@ -690,7 +690,8 @@ return view.extend({
 		o.rmempty = true;
 
 		o = s.option(form.MultiValue, 'regions', _('Country filter'),
-			_('Only keep IPs tagged with the selected countries. Leave none selected to keep every country on this port.'));
+			_('Only keep IPs tagged with the selected countries. Leave none selected to keep every country on this port. The V6 entry selects IPv6 candidates (V6 rows in the merged library are tagged V6).'));
+		o.value('V6', _('IPv6'));
 		o.value('JP', _('Japan'));
 		o.value('SG', _('Singapore'));
 		o.value('KR', _('South Korea'));
