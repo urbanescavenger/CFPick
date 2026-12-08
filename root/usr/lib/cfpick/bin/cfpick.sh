@@ -1776,14 +1776,20 @@ function build_ip_list_file(){
     local full="${ONLINE_RAW_FULL:-}"
     [ -n "$full" ] && [ -f "$full" ] || { echolog "在线原始(带国家码)文件缺失，无法过滤 list${n}"; return 1; }
 
-    local re=""
+    local re="" want6=0 _regions_uc
     if [ -n "$regions" ]; then
-        re=$(printf '%s' "$regions" | sed 's/^[[:space:],]*//; s/[[:space:],]*$//; s/[[:space:],][[:space:],]*/|/g')
+        _regions_uc=$(printf '%s' "$regions" | tr '[:lower:]' '[:upper:]')
+        case " $(printf '%s' "$_regions_uc" | tr ',' ' ') " in
+            *" V6 "*) want6=1 ;;
+        esac
+        # V6 是地址族条件，不是国家码：从国家码正则里剔掉，单独按地址族放行，
+        # 这样合并库里 V6 行标 V6 或真实国家码都能被「勾 V6」选中。
+        re=$(printf '%s' "$_regions_uc" | sed 's/V6//g; s/^[[:space:],]*//; s/[[:space:],]*$//; s/[[:space:],][[:space:],]*/|/g')
     fi
     local rows
     rows=$(parse_online_line < "$full" | \
-        awk -F'|' -v p="$_port" -v re="$re" '
-            $2 == p && (re == "" || $3 ~ "^(" re ")$") { print $1 "\t" $3 }')
+        awk -F'|' -v p="$_port" -v re="$re" -v want6="$want6" '
+            $2 == p && ((re == "" && want6 == 0) || (re != "" && $3 ~ "^(" re ")$") || (want6 == 1 && $1 ~ /:/)) { print $1 "\t" $3 }')
     printf '%s\n' "$rows" | awk -F'\t' 'NF {print $1}' | sort -u > "$out"
     printf '%s\n' "$rows" | awk -F'\t' 'NF' >> "${RUN_DIR}/ip_cc_map.txt"
     local lines
