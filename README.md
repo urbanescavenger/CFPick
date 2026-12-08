@@ -7,7 +7,7 @@
 
 **CFPick 是一个 Cloudflare CDN 优选 IP 工具：用真实的代理内核在本机实测，从 Cloudflare 真实的 CDN 边缘节点中挑出对你这条线路最快的 IP。**
 
-*   **候选可以来自最新的在线优选 IP 列表**：选择在线源后，每轮测速前都会实时拉取最新列表（`IP:PORT#国家码`，可按国家和端口筛选）。默认地址是我们的合并库 `Cloudflare-IP/main/ip_libs.txt`（由该仓库 Action 每小时把 CM、IPDB、LancelotRar、HandsomeMJZ、HostMonit、VPS789 等多个库归一化合并），GitHub 不可达时自动退到 CM 源 `zip.cm.edu.kg/all.txt`；设置页把在线源做成了列表：一行一个源，勾选表示启用（可多选），最下方输入框回车即添加；启用的源逐个下载后合并去重，单个源失败只跳过它。也可改用内置 IPv4 / IPv6 列表或自定义 IP 文件。列表只是候选，不是最终结论。
+*   **候选可以来自最新的在线优选 IP 列表**：选择在线源后，每轮测速前都会实时拉取最新列表（`IP:PORT#国家码` 或 `[IPv6]:PORT#国家码`，可按国家和端口筛选）。默认地址是我们的合并库 `Cloudflare-IP/main/ip_libs.txt`（由该仓库 Action 每小时把 CM、IPDB、LancelotRar、HandsomeMJZ、HostMonit、VPS789 等多个库归一化合并），GitHub 不可达时自动退到 CM 源 `zip.cm.edu.kg/all.txt`；设置页把在线源做成了列表：一行一个源，勾选表示启用（可多选），最下方输入框回车即添加；启用的源逐个下载后合并去重，单个源失败只跳过它。也可改用内置 IPv4 / IPv6 列表或自定义 IP 文件。列表只是候选，不是最终结论。
 *   **用真实内核、真实链路测速**：每个候选 IP 都临时写进节点配置，由本机 mihomo / Xray-core 内核，或你已有的 [PassWall](https://github.com/xiaorouji/openwrt-passwall) 节点拉起本地 SOCKS，对候选 IP 发起真实连接并实测。
 *   **选的是本地最优，而不是列表排名**：先对全部候选测延迟，再对延迟最优的若干 IP 真实下载固定大小文件测吞吐；最终选哪个 IP 取决于你本机的实际网络，而不是别人测出来的排序。
 

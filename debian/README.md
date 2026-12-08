@@ -40,7 +40,7 @@ Python3 标准库实现的 Web 可视化页面。
 * **复测现有最优**：`cfpick run retest` 只使用当前 `result.csv` 中该节点的行与链接里的原始 IP，
   不重新下载在线列表。
 * **候选 IP 来源**：内置 IPv4/IPv6 CIDR 列表（每个 /24 取样，可选扫描整个 /24）、在线 CM 源
-  （`IP:PORT#国家码`，按五个列表分别过滤端口/国家）、自定义文件、复测模式。
+  （`IP:PORT#国家码` / `[IPv6]:PORT#国家码`，按五个列表分别过滤端口/国家）、自定义文件、复测模式。
 * **Web 可视化**：状态 3 秒轮询、开始/停止/复测、按节点分组的最优 IP、完整结果表、
   历史延迟折线图（Chart.js 本地内置，带 tooltip/点击详情）、增量日志、内核管理。
 * **节点页独立控制**：每个 worker 行有「测速 / 复测 / 停止」三个按钮。测速/复测只跑这一个
@@ -290,7 +290,7 @@ cfpick serve              # 前台启动 Web（--listen 0.0.0.0 --port 8787）
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
 | `ip_source` | `builtin_ipv4` | `builtin_ipv4` / `builtin_ipv6` / `online` / `custom_file` |
-| `ip_online_url` | 合并库 + CM 源 | 在线源地址，格式 `IP:PORT#CC`；可填多个（空格/换行分隔），逐个下载合并，单个源失败只跳过它 |
+| `ip_online_url` | 合并库 + CM 源 | 在线源地址，格式 `IP:PORT#CC`（IPv6 用 `[IPv6]:PORT#CC`，端口可省略，默认 443）；可填多个（空格/换行分隔），逐个下载合并，单个源失败只跳过它 |
 | `custom_ip_file` | 空 | 自定义列表路径，支持 CIDR 与纯 IP |
 | `custom_allip` | `false` | 自定义 IPv4 CIDR 是否展开 /24 内全部地址 |
 | `ip_lists` | 5 行 | 在线 CM 源的五个过滤列表：`enabled` / `name` / `regions` / `port` / `latency_max`（该列表的延迟上限，0 = 跟随全局，用于不同地区不同标准） |
