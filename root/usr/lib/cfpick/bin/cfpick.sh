@@ -2643,7 +2643,7 @@ nt_download_phase() {
                 nt_download_one_ip "$_W" "$_ip" "$_fb" "$_tmo" "$_port" "${_flag}_${_i}_fb"
                 _spd="$NT_DL_SPEED"
                 if [ "$(awk -v s="$_spd" 'BEGIN{print ((s+0)>0)?1:0}')" = "1" ]; then
-                    echolog "下载测速 [${_Wn}] ${_i}/${_cnt} - ${_ip} Ookla 失败，已回退 CF"
+                    echolog "下载测速 [${_Wn}] ${_i}/${_cnt} - ${_ip} Ookla 失败，已回退备用源"
                 fi
             fi
             log_size_guard
@@ -2729,27 +2729,39 @@ nt_download_worker() {
         [ -n "$(monitor_result_ip "$_W")" ] || return 0
     _Wn="$(uci -q get "passwall.${_W}.remarks" 2>/dev/null)"; _Wn="${_Wn:-${_W}}"
     # 下载源：Ookla 优先，CF __down 备用。缓存里没有（或节点配置已变）就现探一次；
-    # 探测失败不阻塞，直接用 CF。
-    local _ook _oaddr _cf _npdl
+    # 探测失败不阻塞，直接用 CF。自定义下载 URL（全局或节点级）直接用，不探 Ookla。
+    local _ook _oaddr _cf _npdl _fb
     eval "_npdl=\${node_ip_dl_${_W}:-}"
     if [ -n "$_npdl" ]; then
         _cf="$_npdl"; _ook=""
     else
         _cf="${DL_TEST_URL:-https://speed.cloudflare.com/__down?bytes=999999}"
-        _ook="$(ookla_state_url "$_W")"
-        if [ -z "$_ook" ]; then
-            _oaddr="$(uci -q get "passwall.${_W}.address" 2>/dev/null)"
-            if [ -n "$_oaddr" ] && nt_probe_ookla_endpoint "$_W" "$_oaddr" "$_port" "${_flag}_probe" >/dev/null 2>&1; then
+        case "$_cf" in
+            https://speed.cloudflare.com/__down*)
                 _ook="$(ookla_state_url "$_W")"
-            fi
-        fi
+                if [ -z "$_ook" ]; then
+                    _oaddr="$(uci -q get "passwall.${_W}.address" 2>/dev/null)"
+                    if [ -n "$_oaddr" ] && nt_probe_ookla_endpoint "$_W" "$_oaddr" "$_port" "${_flag}_probe" >/dev/null 2>&1; then
+                        _ook="$(ookla_state_url "$_W")"
+                    fi
+                fi
+                ;;
+            *)
+                # 自定义全局下载 URL：直接用，跳过 Ookla（与 Python 端一致）。
+                _ook=""
+                ;;
+        esac
     fi
     # 探测用的 2MB 文件只负责选点；正式测速固定用 4.47MB 文件，窗口更长、更接近
     # 持续吞吐（和 CF 5MB 基准同量级）。缓存里存的是探测 URL，这里统一换文件名。
     _ook=$(printf '%s' "$_ook" | sed 's#/random[0-9]*x[0-9]*\.jpg$#/random1500x1500.jpg#')
-    [ -n "$_ook" ] || _ook="$_cf"
+    if [ -n "$_ook" ]; then
+        _fb="$_cf"
+    else
+        _ook="$_cf"; _fb=""
+    fi
     nt_download_phase "$_W" "$_rfile" "$_Wn" "${DL_TEST_COUNT:-5}" \
-        "$_ook" "${DL_TEST_TIME:-10}" "$_port" "$_flag" "$_cf"
+        "$_ook" "${DL_TEST_TIME:-10}" "$_port" "$_flag" "$_fb"
 }
 
 # 某个 worker 一跑完自己的候选就提前做下载实测：抢全局 commit 锁，其他 worker
