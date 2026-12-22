@@ -70,6 +70,9 @@ class Engine:
         # Nodes that produced at least one fresh passing candidate in this
         # session.  A run that only carried previous rows is not a success.
         self.fresh_nodes = set()
+        # 节点完成时已提前归档历史/写 DDNS 的节点名（收尾 _commit 跳过，避免重复）。
+        self.early_committed = set()
+        self._early_ddns_reports = []
         # Diagnostic for the last download attempt (curl rc / HTTP code /
         # bytes / average speed) so a failed IP's log line says why.  The
         # download stage is serial, so one slot is enough.
@@ -1197,6 +1200,66 @@ class Engine:
         self.log.log("下载测速 [%s] 未取得任何有效速度，该节点本轮不视为有效结果" % node["name"])
         return ordered, 0, details
 
+    def _early_commit_node(self, node, rows):
+        """单节点下载完成后立即归档历史并写该节点 DDNS，不等整个任务结束。"""
+        name = node["name"]
+        if name in self.early_committed or name not in self.fresh_nodes or not rows:
+            return
+        ordered = result.sort_rows(rows, "speed")
+        for row in ordered:
+            row.node = name
+            row.node_id = str(node.get("id") or "")
+        when = result.now_text()
+        # 快速复测是临时候选数组，不写历史（与 _commit 一致）。
+        if not self.quick:
+            result.append_history(ordered, when)
+            self.log.log("提前归档 [%s]：节点已完成，立即写入历史（最优 %s）" % (
+                name, ordered[0].ip))
+        ddns_enabled = bool((self.cfg.get("ddns") or {}).get("enabled"))
+        if ddns_enabled and node.get("ddns_domain"):
+            try:
+                report = ddns.apply(self.cfg, [node], ordered,
+                                    log=self.log.log, when=when)
+            except Exception as exc:
+                report = {
+                    "enabled": True, "provider": "cloudflare", "at": when,
+                    "ok": False, "nodes": [], "error": str(exc),
+                }
+                self.log.log("DDNS 写入异常: %s" % exc)
+            self._early_ddns_reports.append(report)
+            self.log.log("提前写入 DDNS [%s]：节点已完成，立即更新 DNS" % name)
+        self.early_committed.add(name)
+
+    @staticmethod
+    def _merge_ddns_reports(reports):
+        """把逐节点提前写入的 DDNS 报告与收尾剩余节点的报告合并成一份。"""
+        reports = [report for report in reports if report]
+        if not reports:
+            return None
+        if len(reports) == 1:
+            return reports[0]
+        merged = {
+            "enabled": any(report.get("enabled") for report in reports),
+            "provider": "cloudflare",
+            "at": reports[-1].get("at", ""),
+            "ok": all(report.get("ok", True) for report in reports),
+            "nodes": [],
+            "updated": sum(int(report.get("updated") or 0) for report in reports),
+            "created": sum(int(report.get("created") or 0) for report in reports),
+            "unchanged": sum(int(report.get("unchanged") or 0) for report in reports),
+            "failed": sum(int(report.get("failed") or 0) for report in reports),
+            "error": "",
+            "summary": [],
+        }
+        for report in reports:
+            merged["nodes"].extend(report.get("nodes") or [])
+            merged["summary"].extend(report.get("summary") or [])
+        errors = [str(report.get("error")) for report in reports
+                  if report.get("error")]
+        if errors:
+            merged["error"] = "；".join(errors)
+        return merged
+
     def _download_stage(self, nodes, rows_by_node):
         """Run the serial download stage; return nodes whose downloads all failed."""
         if not self.dl_enabled:
@@ -1216,6 +1279,9 @@ class Engine:
             rows, kept, details = self._download_phase(node, original)
             rows_by_node[node["name"]] = rows
             all_details.extend(details)
+            if kept:
+                # 节点完成即提交：历史 + 该节点 DDNS，不等其他节点。
+                self._early_commit_node(node, rows)
             # 有候选却一个下载都没成功：等其他节点测完后复测一轮。
             if original and not kept:
                 failed.append(node)
@@ -1272,6 +1338,7 @@ class Engine:
                 rows_by_node[name] = rows
                 self.log.log("复测 [%s] 下载成功 %d 个，已用复测结果替换该节点结果" % (
                     name, kept))
+                self._early_commit_node(node, rows)
             else:
                 self.log.log("复测 [%s] 下载仍全部失败，保留上一轮结果" % name)
         if all_details:
@@ -1324,6 +1391,9 @@ class Engine:
                 merged.append(row)
 
         merged = result.sort_rows(merged, "speed")
+        early_names = set(self.early_committed)
+        remaining_rows = [row for row in merged
+                          if (row.node or "") not in early_names]
         if not merged:
             when = result.now_text()
             if self.quick:
@@ -1356,7 +1426,8 @@ class Engine:
             combined = merged
             self.log.log("快速复测：不写入 result.csv，保留原候选名单供随后的正常复测使用")
         else:
-            result.append_history(merged, when)
+            if remaining_rows:
+                result.append_history(remaining_rows, when)
             # Prune against every configured node, not just the nodes this run
             # touched: a partial run must not erase other nodes' history.
             configured_ids = [
@@ -1384,15 +1455,21 @@ class Engine:
         # successful speed test into a failed run.
         ddns_report = None
         if (self.cfg.get("ddns") or {}).get("enabled"):
-            try:
-                ddns_report = ddns.apply(
-                    self.cfg, nodes, merged, log=self.log.log, when=when)
-            except Exception as exc:
-                ddns_report = {
-                    "enabled": True, "provider": "cloudflare", "at": when,
-                    "ok": False, "nodes": [], "error": str(exc),
-                }
-                self.log.log("DDNS 写入异常: %s" % exc)
+            reports = list(self._early_ddns_reports)
+            remaining_nodes = [node for node in nodes
+                               if node["name"] not in early_names]
+            if remaining_nodes:
+                try:
+                    reports.append(ddns.apply(
+                        self.cfg, remaining_nodes, remaining_rows,
+                        log=self.log.log, when=when))
+                except Exception as exc:
+                    reports.append({
+                        "enabled": True, "provider": "cloudflare", "at": when,
+                        "ok": False, "nodes": [], "error": str(exc),
+                    })
+                    self.log.log("DDNS 写入异常: %s" % exc)
+            ddns_report = self._merge_ddns_reports(reports)
 
         best = combined[0]
         state_fields = {

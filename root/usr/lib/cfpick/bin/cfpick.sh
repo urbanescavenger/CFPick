@@ -2942,6 +2942,50 @@ nt_download_worker() {
         "$_ook" "${DL_TEST_TIME:-10}" "$_port" "$_flag" "$_fb"
 }
 
+# ── 单节点完成即提交（历史 + DDNS）─────────────────────────────────
+# 多节点任务里每个节点独立：该节点下载实测完成、确认有有效结果（.fresh + .dlok）
+# 后立即归档 history.csv 并写该节点的 DDNS（只处理这个节点，cfpick ddns uci-apply
+# --node），不必等整个任务结束。result.csv 合并与 passwall 写回仍在收尾统一做；
+# 收尾阶段按 early_committed_ids 跳过已提前提交的节点，避免历史/DDNS 重复。
+nt_node_early_commit() {
+    local _W=${1:-} _rfile=${2:-} _single _nm _nname _cnt
+    [ -n "$_W" ] && [ -f "$_rfile" ] || return 0
+    [ -f "${_rfile}.fresh" ] && [ -f "${_rfile}.dlok" ] || return 0
+    [ -n "$(first_result_ip "$_rfile")" ] || return 0
+    [ -f "${RUN_DIR}/early_committed_ids" ] && grep -qxF "$_W" "${RUN_DIR}/early_committed_ids" 2>/dev/null && return 0
+    _nm="$(uci -q get "passwall.${_W}.remarks" 2>/dev/null)"; _nm="${_nm:-$_W}"
+    _nname="${_nm//,/ }"
+    _single="${RUN_DIR}/early_commit_${_W}"
+    {
+        echo "IP 地址,已发送,已接收,丢包率,平均延迟,下载速度(MB/s),地区码,节点,节点ID"
+        sed -n '2,$p' "$_rfile" 2>/dev/null | grep -av '^#' | \
+            awk -F, -v n="$_nname" -v id="$_W" 'NF>=7 && $1!="" && $1!="IP 地址" {print $0 "," n "," id}'
+        echo "# Speed test time: $(date +'%Y-%m-%d %H:%M:%S')"
+    } > "$_single" 2>/dev/null
+    _cnt=$(awk -F, 'NF>=8 && $1!="" && $1!="IP 地址" {c++} END{print c+0}' "$_single" 2>/dev/null)
+    case "$_cnt" in ''|*[!0-9]*) _cnt=0 ;; esac
+    if [ "$_cnt" -le 0 ]; then
+        rm -f "$_single"
+        return 0
+    fi
+    if [ "${QUICK_RETEST:-0}" != "1" ]; then
+        append_persistent_history "$_single"
+        echolog "提前归档 [${_nm}]：节点已完成，立即写入 history.csv"
+    fi
+    if [ "$(uci -q get cfpick.global.ddns_enabled 2>/dev/null)" = "1" ] && nt_node_has_ddns "$_W"; then
+        echolog "提前写入 DDNS [${_nm}]：节点已完成，立即更新 DNS"
+        if /usr/bin/cfpick ddns uci-apply --node "$_W" --result "$_single" >>"$LOG_FILE" 2>&1; then
+            echo ok >> "${RUN_DIR}/early_ddns_status"
+        else
+            echo fail >> "${RUN_DIR}/early_ddns_status"
+            echolog "警告：提前 DDNS 写入 [${_nm}] 失败（不影响测速结果）"
+        fi
+    fi
+    printf '%s\n' "$_W" >> "${RUN_DIR}/early_committed_ids"
+    rm -f "$_single"
+    return 0
+}
+
 # 某个 worker 一跑完自己的候选就提前做下载实测：抢全局 commit 锁，其他 worker
 # 的探测会在 wait_while_downloading 处暂停让路；主进程收尾时按 .pwdl 标记跳过。
 NT_WORKER_DL=0
@@ -2965,6 +3009,8 @@ nt_worker_download() {
         : > "${_rfile}.pwdlfail"
     else
         : > "${_rfile}.pwdl"
+        # 节点完成即提交：历史 + 该节点 DDNS，不等整个任务收尾。
+        nt_node_early_commit "$_W" "$_rfile"
     fi
     commit_lock_release
     trap - EXIT
@@ -3003,6 +3049,7 @@ nt_retest_failed_worker() {
         [ -f "${_tmp}.fresh" ] && : > "${_rfile}.fresh"
         [ -f "${_tmp}.dlok" ] && : > "${_rfile}.dlok"
         echolog "复测 [${_wn}] 下载成功，已用复测结果替换该节点结果"
+        nt_node_early_commit "$_W" "$_rfile"
     else
         rm -f "$_tmp" "${_tmp}.fresh" "${_tmp}.dlok"
         echolog "复测 [${_wn}] 下载仍全部失败，保留上一轮结果"
@@ -3048,7 +3095,11 @@ nt_download_stage() {
         fi
         NT_DL_FAILED=0
         nt_download_worker "$_W" "$_rfile" "$((PROBE_PORT_TASK + _i - 1))" "${NODE_TEST_FLAG_BASE}_${_i}_dl"
-        [ "$NT_DL_FAILED" = "1" ] && _failed="$_failed ${_i}:${_W}:${_orig}"
+        if [ "$NT_DL_FAILED" = "1" ]; then
+            _failed="$_failed ${_i}:${_W}:${_orig}"
+        else
+            nt_node_early_commit "$_W" "$_rfile"
+        fi
     done < "$_map"
 
     # 其他 worker 的下载全部结束后，对下载全部失败的节点各完整复测一轮。
@@ -3826,9 +3877,24 @@ node_speed_test() {
                 return 1
             fi
             echo "# Speed test time: $(date +'%Y-%m-%d %H:%M:%S')" >> "$merged"
+            # 已在节点完成时提前提交（历史 + DDNS）的节点不再重复写：从收尾文件里剔除。
+            _rest_file="$merged"
+            if [ -s "${RUN_DIR}/early_committed_ids" ]; then
+                _early_ids=" $(tr '\n' ' ' < "${RUN_DIR}/early_committed_ids" 2>/dev/null) "
+                awk -F, -v ids="$_early_ids" '
+                    /^#/ { print; next }
+                    NF>=9 && index(ids, " " $9 " ") > 0 { next }
+                    { print }
+                ' "$merged" > "${merged}.rest" 2>/dev/null
+                _rest_file="${merged}.rest"
+            fi
+            _rest_rows=$(awk -F, 'NF>=8 && $1!="" && $1!="IP 地址" {c++} END{print c+0}' "$_rest_file" 2>/dev/null)
+            case "$_rest_rows" in ''|*[!0-9]*) _rest_rows=0 ;; esac
             # 快速复测的名单只是本轮的临时数组：不写 result.csv / 不追加历史，
             # 测完即随 $merged 删除，原候选名单原封不动留给随后的正常复测。
-            [ "${QUICK_RETEST:-0}" != "1" ] && append_persistent_history "$merged"
+            if [ "${QUICK_RETEST:-0}" != "1" ] && [ "$_rest_rows" -gt 0 ]; then
+                append_persistent_history "$_rest_file"
+            fi
             # ── 写回配置 → 重启生效 → 发布结果 ──
             # 顺序固定：先把配置写全（原子替换 + 读回校验），再 restart 让运行时生效，最后才发布
             # result.csv —— 保证「UI 看到新结果」就一定意味着「各节点已拿到自己的最优 IP」。
@@ -3844,14 +3910,28 @@ node_speed_test() {
                 echolog "警告：最优 IP 未写入 passwall 配置，收尾按测前配置回滚"
             fi
             # DDNS：配置了 ddns_domain 的节点，最优 IP 写到 Cloudflare DNS；这些节点
-            # 已在上面排除出 passwall 写回清单。DDNS 失败不影响测速结果。
+            # 已在上面排除出 passwall 写回清单。节点完成时已提前写过的这里跳过；
+            # 尚未提交的节点在收尾统一写。DDNS 失败不影响测速结果。
             if [ "$(uci -q get cfpick.global.ddns_enabled 2>/dev/null)" = "1" ]; then
-                echolog "开始写入 DDNS：按节点最优 IP 更新 Cloudflare DNS"
-                if /usr/bin/cfpick ddns uci-apply --result "$merged" >>"$LOG_FILE" 2>&1; then
-                    TASKLOG_DDNS_STATUS="已写入"
-                else
+                _early_ddns_ok=$(grep -c '^ok$' "${RUN_DIR}/early_ddns_status" 2>/dev/null || true)
+                case "$_early_ddns_ok" in ''|*[!0-9]*) _early_ddns_ok=0 ;; esac
+                _early_ddns_fail=$(grep -c '^fail$' "${RUN_DIR}/early_ddns_status" 2>/dev/null || true)
+                case "$_early_ddns_fail" in ''|*[!0-9]*) _early_ddns_fail=0 ;; esac
+                if [ "$_early_ddns_fail" -gt 0 ]; then
                     TASKLOG_DDNS_STATUS="有节点失败"
-                    echolog "警告：DDNS 有节点未完成（明细见上，不影响测速结果）"
+                elif [ "$_early_ddns_ok" -gt 0 ]; then
+                    TASKLOG_DDNS_STATUS="已写入"
+                fi
+                if [ "$_rest_rows" -gt 0 ]; then
+                    echolog "开始写入 DDNS：按节点最优 IP 更新 Cloudflare DNS"
+                    if /usr/bin/cfpick ddns uci-apply --result "$_rest_file" >>"$LOG_FILE" 2>&1; then
+                        [ "$_early_ddns_fail" -eq 0 ] && TASKLOG_DDNS_STATUS="已写入"
+                    else
+                        TASKLOG_DDNS_STATUS="有节点失败"
+                        echolog "警告：DDNS 有节点未完成（明细见上，不影响测速结果）"
+                    fi
+                else
+                    echolog "DDNS：参与本次的节点均已在完成时提前更新，无需重复写入"
                 fi
             fi
             # 全量任务才滚动历史；局部任务只替换自己 worker 的行，避免把别的 worker 的结果滚进 .1。
@@ -3863,7 +3943,7 @@ node_speed_test() {
             elif ! merge_run_result "$merged" "$NODE_TESTED_WORKERS"; then
                 echolog "警告：合并 result.csv 失败，保留上一次结果"
             fi
-            rm -f "$merged"
+            rm -f "$merged" "${merged}.rest"
             bestip=$(first_result_ip "$IP_FILE")
             rm -f "$reapply" "${RUN_DIR}/.nt_committing" 2>/dev/null
             trap node_test_cleanup EXIT INT TERM

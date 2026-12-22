@@ -204,6 +204,9 @@ def cmd_ddns_uci_apply(args):
 
     settings = passwall.ddns_config()
     nodes = passwall.node_ip_ddns()
+    if getattr(args, "node", ""):
+        # 单节点提前提交：只处理指定 worker，其他节点没有本次结果不算失败。
+        nodes = [item for item in nodes if item["node"] == args.node]
     if not settings["enabled"]:
         _print_json({"enabled": False, "message": "DDNS 未启用"})
         return 0
@@ -232,6 +235,8 @@ def cmd_ddns_uci_preview(args):
 
     settings = passwall.ddns_config()
     nodes = passwall.node_ip_ddns()
+    if getattr(args, "node", ""):
+        nodes = [item for item in nodes if item["node"] == args.node]
     rows, when = result.read_result(args.result or None)
     cfg = {"ddns": settings}
     node_list = [{
@@ -427,6 +432,8 @@ def build_parser():
                              choices=["show", "apply", "verify", "uci-apply", "uci-preview"])
     ddns_parser.add_argument("--result", default="",
                              help="uci-apply/uci-preview: result.csv written by the shell pipeline")
+    ddns_parser.add_argument("--node", default="",
+                             help="uci-apply/uci-preview: limit to one PassWall node id (per-node early commit)")
     ddns_parser.add_argument("--token", default="",
                              help="verify: token to check instead of the UCI value")
     ddns_parser.add_argument("--zone-id", default="",

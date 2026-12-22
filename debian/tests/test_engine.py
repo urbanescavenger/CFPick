@@ -82,6 +82,10 @@ class DownloadRetryTests(unittest.TestCase):
         state = mock.patch.object(engine.lock, "write_state")
         state.start()
         self.addCleanup(state.stop)
+        # 节点完成即提交（历史/DDNS）另测；这里只验证下载/复测调度。
+        early = mock.patch.object(engine.Engine, "_early_commit_node")
+        early.start()
+        self.addCleanup(early.stop)
         self.eng = engine.Engine(self.cfg, self.log, "start", "/bin/true",
                                  "mihomo", tempfile.mkdtemp())
         self.node = {"name": "a", "slot": 1, "ip_list": "",
@@ -463,6 +467,82 @@ class AsnSlotAndSubnetTests(unittest.TestCase):
                          ["1.1.1.1", "1.1.1.2", "1.1.1.3", "3.3.3.1"])
         self.assertTrue(any("[跳过: 机房名额已满(3)]" in line for line in self.log.lines))
         self.assertTrue(any("[跳过: 网段连续5次失败已淘汰]" in line for line in self.log.lines))
+
+
+class EarlyCommitTests(unittest.TestCase):
+    """多节点任务里单节点完成即归档历史并写该节点 DDNS。"""
+
+    def setUp(self):
+        self.cfg = {
+            "nodes": [],
+            "download_enabled": True,
+            "download_count": 2,
+            "download_url": "https://example.test/dl",
+            "download_time": 1,
+            "iterate_enabled": False,
+            "asn_slot_count": 0,
+            "subnet_fail_limit": 0,
+            "export": {"json": False},
+            "ddns": {
+                "enabled": True, "ip_count": 1, "ttl": 300,
+                "cloudflare": {"api_token": "t", "zone_name": "example.com",
+                               "zone_id": "", "proxied": False},
+            },
+        }
+        self.log = FakeLogger()
+        self.eng = engine.Engine(self.cfg, self.log, "start", "/bin/true",
+                                 "mihomo", tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.eng.run_dir, True)
+        self.node_a = {"name": "a", "id": "id-a", "ddns_domain": "a.example.com"}
+        self.node_b = {"name": "b", "id": "id-b", "ddns_domain": "b.example.com"}
+        self.rows_a = [result.Row(ip="1.1.1.1", latency=10, speed=5.0)]
+        self.rows_b = [result.Row(ip="2.2.2.1", latency=20, speed=3.0)]
+
+    def test_early_commit_writes_history_and_single_node_ddns(self):
+        self.eng.fresh_nodes.add("a")
+        report = {"enabled": True, "ok": True, "nodes": [{"node": "a"}],
+                  "summary": ["a: 更新 1"], "error": ""}
+        with mock.patch.object(engine.result, "append_history") as hist, \
+             mock.patch.object(engine.ddns, "apply", return_value=report) as apply:
+            self.eng._early_commit_node(self.node_a, self.rows_a)
+            # 同一节点重复调用不会重复归档/写 DNS
+            self.eng._early_commit_node(self.node_a, self.rows_a)
+        self.assertEqual(hist.call_count, 1)
+        hist_rows = hist.call_args.args[0]
+        self.assertEqual(hist_rows[0].node, "a")
+        self.assertEqual(hist_rows[0].node_id, "id-a")
+        self.assertEqual(apply.call_count, 1)
+        self.assertEqual([n["name"] for n in apply.call_args.args[1]], ["a"])
+        self.assertEqual([r.ip for r in apply.call_args.args[2]], ["1.1.1.1"])
+        self.assertIn("a", self.eng.early_committed)
+
+    def test_commit_skips_early_committed_nodes(self):
+        self.eng.fresh_nodes.update({"a", "b"})
+        self.eng.early_committed.add("a")
+        early_report = {"enabled": True, "ok": True, "nodes": [{"node": "a"}],
+                        "summary": ["a: 更新 1"], "error": "", "updated": 1}
+        final_report = {"enabled": True, "ok": True, "nodes": [{"node": "b"}],
+                        "summary": ["b: 更新 1"], "error": "", "updated": 1}
+        self.eng._early_ddns_reports.append(early_report)
+        with mock.patch.object(engine.lock, "write_state"), \
+             mock.patch.object(engine.asn, "backfill_ips"), \
+             mock.patch.object(engine.result, "append_history") as hist, \
+             mock.patch.object(engine.result, "prune_history"), \
+             mock.patch.object(engine.result, "merge_result",
+                               side_effect=lambda rows, *_a, **_k: rows), \
+             mock.patch.object(engine.result, "write_result"), \
+             mock.patch.object(engine.ddns, "apply", return_value=final_report) as apply:
+            ok = self.eng._commit(
+                [self.node_a, self.node_b],
+                {"a": list(self.rows_a), "b": list(self.rows_b)})
+        self.assertTrue(ok)
+        self.assertEqual(hist.call_count, 1)
+        self.assertEqual([r.node for r in hist.call_args.args[0]], ["b"])
+        self.assertEqual(apply.call_count, 1)
+        self.assertEqual([n["name"] for n in apply.call_args.args[1]], ["b"])
+        self.assertEqual([r.node for r in apply.call_args.args[2]], ["b"])
+        self.assertTrue(self.eng.task_ddns)
+        self.assertTrue(self.eng.task_summary["ip"])
 
 
 if __name__ == "__main__":
