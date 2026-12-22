@@ -998,7 +998,7 @@ function list_section_numbers(){
 }
 
 function read_config(){
-    get_global_config "enabled" "custom_cron_enabled" "custom_cron" "tl" "tll" "tlr" "ip_source" "custom_ip_file" "custom_allip" "ip_online_url" "ip_online_regions" "node_test_node" "node_test_url" "node_test_count" "node_test_timeout" "node_test_probes" "node_test_threads" "download_test_enabled" "download_test_count" "download_test_size" "download_test_url" "download_test_time" "iterate_enabled" "iterate_minutes" "iterate_converge_count" "standalone_enabled" "standalone_core" "monitor_enabled" "monitor_interval" "monitor_failures" "netcheck_enabled" "netcheck_target"
+    get_global_config "enabled" "custom_cron_enabled" "custom_cron" "tl" "tll" "tlr" "ip_source" "custom_ip_file" "custom_allip" "ip_online_url" "ip_online_regions" "node_test_node" "node_test_url" "node_test_count" "node_test_timeout" "node_test_probes" "node_test_threads" "download_test_enabled" "download_test_count" "download_test_size" "download_test_url" "download_test_time" "asn_slot_count" "subnet_fail_limit" "iterate_enabled" "iterate_minutes" "iterate_converge_count" "standalone_enabled" "standalone_core" "monitor_enabled" "monitor_interval" "monitor_failures" "netcheck_enabled" "netcheck_target"
     get_servers_config "ssr_services" "ssr_enabled" "passwall_enabled" "passwall_services" "passwall2_enabled" "passwall2_services" "bypass_enabled" "bypass_services" "vssr_enabled" "vssr_services" "DNS_enabled" "AliDNS_ip_count" "HOST_enabled" "MosDNS_enabled" "MosDNS_ip_count" "openclash_restart" "AstraDNS_enabled" "AstraDNS_config" "AstraDNS_bin"
     # CM 备选 IP 列表（ip_list 命名段 list1..listN；默认 5 个，操作台可添加更多）
     IP_LIST_NUMS="$(list_section_numbers)"
@@ -1704,6 +1704,103 @@ history_backfill_asn() {
 provider_name() {
     [ -n "${1:-}" ] || return 0
     awk -F '\t' -v a="$1" '$1==a {print $2; exit}' "$ASN_PROVIDERS" 2>/dev/null
+}
+
+# ── 每机房延迟通过名额 / 同网段连续失败淘汰 ──────────────────────────
+# 每个 worker 的探测循环用 RUN_DIR 下的小文件维护会话内状态（每轮迭代独立）：
+#   asn_pass_<flag>   ASN<TAB>已保留数量
+#   subnet_fail_<flag> /24网段<TAB>连续失败次数
+# 每个机房最多保留 ASN_SLOT_LIMIT 个通过延迟筛选的 IP（当前最优 IP、每机房首个
+# 成功 IP、当前最优同机房例外仍生效，它们也占用名额）；同一 /24 网段连续
+# SUBNET_FAIL_LIMIT 个 IP 延迟不过就跳过该网段剩余 IP。
+subnet_key_of_ip() {
+    case "${1:-}" in
+        *:*) return 0 ;;                 # IPv6 不做网段淘汰（与 Python 版一致）
+        *.*) printf '%s\n' "${1%.*}.0/24" ;;
+        *) return 0 ;;
+    esac
+}
+
+asn_pass_count() {
+    local _f="${RUN_DIR}/asn_pass_${1:-}" _n
+    [ -s "$_f" ] || { echo 0; return 0; }
+    _n=$(awk -F '\t' -v a="${2:-}" '$1==a {print $2+0; exit}' "$_f" 2>/dev/null)
+    case "$_n" in ''|*[!0-9]*) _n=0 ;; esac
+    echo "$_n"
+}
+
+asn_pass_inc() {
+    local _f="${RUN_DIR}/asn_pass_${1:-}" _a="${2:-}"
+    [ -n "$_a" ] || return 0
+    touch "$_f" 2>/dev/null
+    awk -F '\t' -v OFS='\t' -v a="$_a" '
+        BEGIN { done=0 }
+        $1==a { print $1, $2+1; done=1; next }
+        { print }
+        END { if (!done) print a, 1 }
+    ' "$_f" > "${_f}.new" 2>/dev/null && mv -f "${_f}.new" "$_f"
+}
+
+subnet_fail_count() {
+    local _f="${RUN_DIR}/subnet_fail_${1:-}" _n
+    [ -s "$_f" ] || { echo 0; return 0; }
+    _n=$(awk -F '\t' -v k="${2:-}" '$1==k {print $2+0; exit}' "$_f" 2>/dev/null)
+    case "$_n" in ''|*[!0-9]*) _n=0 ;; esac
+    echo "$_n"
+}
+
+subnet_fail_update() {
+    local _f="${RUN_DIR}/subnet_fail_${1:-}" _k="${2:-}" _v="${3:-0}"
+    [ -n "$_k" ] || return 0
+    touch "$_f" 2>/dev/null
+    awk -F '\t' -v OFS='\t' -v k="$_k" -v v="$_v" '
+        BEGIN { done=0 }
+        $1==k { print k, v+0; done=1; next }
+        { print }
+        END { if (!done && v+0 > 0) print k, v+0 }
+    ' "$_f" > "${_f}.new" 2>/dev/null && mv -f "${_f}.new" "$_f"
+}
+
+# 探测前检查该 IP 是否按规则跳过；输出非空原因表示跳过。
+nt_probe_skip_reason() {
+    local _flag="${1:-}" _ip="${2:-}" _cur="${3:-}" _key _asn _c
+    [ -n "$_cur" ] && [ "$_ip" = "$_cur" ] && return 0
+    if [ "${SUBNET_FAIL_LIMIT:-0}" -gt 0 ] 2>/dev/null; then
+        _key="$(subnet_key_of_ip "$_ip")"
+        if [ -n "$_key" ]; then
+            _c="$(subnet_fail_count "$_flag" "$_key")"
+            [ "${_c:-0}" -ge "$SUBNET_FAIL_LIMIT" ] 2>/dev/null && {
+                echo "网段连续${SUBNET_FAIL_LIMIT}次失败已淘汰"; return 0;
+            }
+        fi
+    fi
+    if [ "${ASN_SLOT_LIMIT:-0}" -gt 0 ] 2>/dev/null; then
+        _asn="$(asn_of_ip "$_ip")"
+        if [ -n "$_asn" ]; then
+            _c="$(asn_pass_count "$_flag" "$_asn")"
+            [ "${_c:-0}" -ge "$ASN_SLOT_LIMIT" ] 2>/dev/null && {
+                echo "机房名额已满(${ASN_SLOT_LIMIT})"; return 0;
+            }
+        fi
+    fi
+    return 0
+}
+
+# 探测后更新状态：保留 → 机房通过计数 +1、网段连续失败清零；丢弃 → 网段连续失败 +1。
+nt_probe_note_result() {
+    local _flag="${1:-}" _ip="${2:-}" _keep="${3:-0}" _asn _key _c
+    _key="$(subnet_key_of_ip "$_ip")"
+    if [ "$_keep" = "1" ]; then
+        [ "${SUBNET_FAIL_LIMIT:-0}" -gt 0 ] 2>/dev/null && [ -n "$_key" ] && \
+            subnet_fail_update "$_flag" "$_key" 0
+        if [ "${ASN_SLOT_LIMIT:-0}" -gt 0 ] 2>/dev/null; then
+            _asn="$(asn_of_ip "$_ip")"
+            [ -n "$_asn" ] && asn_pass_inc "$_flag" "$_asn"
+        fi
+    elif [ "${SUBNET_FAIL_LIMIT:-0}" -gt 0 ] 2>/dev/null && [ -n "$_key" ]; then
+        _c="$(subnet_fail_count "$_flag" "$_key")"
+        subnet_fail_update "$_flag" "$_key" $(( ${_c:-0} + 1 ))
+    fi
 }
 
 # 人类可读的机房标签：AS63949 Akamai Connected Cloud [JP]；名字未知时只显示 ASxxxx。
@@ -2688,10 +2785,17 @@ nt_download_phase() {
         _n=$(awk 'END{print NR+0}' "$_rows" 2>/dev/null)
         echolog "下载测速 [${_Wn}] 共 ${_rep_count} 个机房代表优先实测"
     fi
-    [ "$_cnt" -ge 1 ] 2>/dev/null || _cnt=5
-    _need=$((_rep_count + 1))
-    [ "$_cnt" -lt "$_need" ] 2>/dev/null && _cnt=$_need
-    [ "$_cnt" -gt "$_n" ] && _cnt=$_n
+    if [ "${ASN_SLOT_LIMIT:-0}" -gt 0 ] 2>/dev/null; then
+        # 每机房名额模式：延迟通过集已按机房封顶（默认每机房最多 3 个），
+        # 汇总名单整体进入一轮下载实测。
+        _cnt=$_n
+        echolog "下载测速 [${_Wn}] 每机房名额模式：汇总名单 ${_cnt} 个 IP 全部实测（每机房最多 ${ASN_SLOT_LIMIT} 个）"
+    else
+        [ "$_cnt" -ge 1 ] 2>/dev/null || _cnt=5
+        _need=$((_rep_count + 1))
+        [ "$_cnt" -lt "$_need" ] 2>/dev/null && _cnt=$_need
+        [ "$_cnt" -gt "$_n" ] && _cnt=$_n
+    fi
 
     _hdr=$(sed -n '1p' "$_rfile" 2>/dev/null)
     case "$_hdr" in
@@ -3003,12 +3107,20 @@ node_test_worker() {
         wait_while_downloading || { echolog "worker [${_Wn}] 等待下载时收到停止"; break; }
         core_pause_wait || { echolog "worker [${_Wn}] 等待内核时收到停止"; break; }
         _idx2=$((_idx2 + 1))
-        local _out _keep _sent _recv _loss _avg
+        local _out _keep _sent _recv _loss _avg _skip=""
+        if [ "${ASN_SLOT_LIMIT:-0}" -gt 0 ] 2>/dev/null || [ "${SUBNET_FAIL_LIMIT:-0}" -gt 0 ] 2>/dev/null; then
+            _skip="$(nt_probe_skip_reason "$_flag" "$_ip" "$_cur")"
+        fi
+        if [ -n "$_skip" ]; then
+            echolog "进度: 走节点测速 [${_Wn}] ${_idx2}/${_total} ($((_idx2*100/_total))%) - ${_ip} [跳过: ${_skip}]"
+            continue
+        fi
         _out=$(nt_probe_one_ip "$_W" "$_ip" "$_purl" "$_tmo" "$_probes" "$_port" "$_flag" "$_tcap" "$_cur" "$_cur_asn")
         _keep=${_out%% *}; _out=${_out#* }
         _sent=${_out%% *}; _out=${_out#* }
         _recv=${_out%% *}; _out=${_out#* }
         _loss=${_out%% *}; _avg=${_out#* }
+        nt_probe_note_result "$_flag" "$_ip" "$_keep"
         if [ "$_keep" = "1" ]; then
             echo "${_ip},${_sent},${_recv},${_loss},${_avg},0.00," >> "$_rfile"
             _kept=$((_kept + 1))
@@ -3157,12 +3269,20 @@ node_iterate_worker() {
             core_pause_wait || { echolog "迭代 [${_Wn}] 等待内核时收到停止"; break; }
             _idx2=$((_idx2 + 1))
             echo "$_ip" >> "$_probedfile"
-            local _out _keep _sent _recv _loss _avg
+            local _out _keep _sent _recv _loss _avg _skip=""
+            if [ "${ASN_SLOT_LIMIT:-0}" -gt 0 ] 2>/dev/null || [ "${SUBNET_FAIL_LIMIT:-0}" -gt 0 ] 2>/dev/null; then
+                _skip="$(nt_probe_skip_reason "${_flag}_p${_pass}" "$_ip" "$_cur")"
+            fi
+            if [ -n "$_skip" ]; then
+                echolog "迭代: [${_Wn}] 第 ${_pass} 轮 ${_idx2}/${_total} ($((_idx2*100/_total))%) - ${_ip} [跳过: ${_skip}]"
+                continue
+            fi
             _out=$(nt_probe_one_ip "$_W" "$_ip" "$_purl" "$_tmo" "$_probes" "$_port" "${_flag}_p${_pass}" "$_tcap" "$_cur" "$_cur_asn")
             _keep=${_out%% *}; _out=${_out#* }
             _sent=${_out%% *}; _out=${_out#* }
             _recv=${_out%% *}; _out=${_out#* }
             _loss=${_out%% *}; _avg=${_out#* }
+            nt_probe_note_result "${_flag}_p${_pass}" "$_ip" "$_keep"
             [ "$_keep" = "1" ] && {
                 echo "${_ip},${_sent},${_recv},${_loss},${_avg},0.00," >> "$_passfile"
                 : > "${_rfile}.fresh"
@@ -3303,6 +3423,18 @@ node_speed_test() {
     [ "$DL_TEST_TIME" -le 60 ] 2>/dev/null || DL_TEST_TIME=60
     # 下载实测不在各 worker 内执行：等所有 worker 停止探测后，由主进程按 worker 顺序
     # 逐 IP 串行实测（nt_download_stage），避免下载与仍在探测的 worker 争抢 WAN 带宽。
+
+    # 每机房延迟通过名额：每个机房（ASN）最多保留 N 个通过延迟筛选的 IP 进入下载
+    # 实测，收满后跳过该机房剩余候选（当前最优 IP 与每机房首个成功 IP 例外仍生效，
+    # 也占用名额）；0 = 不限制（旧行为）。同网段连续失败淘汰：同一 /24 网段连续
+    # N 个 IP 延迟不过就跳过该网段剩余候选；0 = 关闭。
+    ASN_SLOT_LIMIT="${asn_slot_count:-3}"
+    case "$ASN_SLOT_LIMIT" in ''|*[!0-9]*) ASN_SLOT_LIMIT=3 ;; esac
+    [ "$ASN_SLOT_LIMIT" -le 10 ] 2>/dev/null || ASN_SLOT_LIMIT=10
+    SUBNET_FAIL_LIMIT="${subnet_fail_limit:-5}"
+    case "$SUBNET_FAIL_LIMIT" in ''|*[!0-9]*) SUBNET_FAIL_LIMIT=5 ;; esac
+    [ "$SUBNET_FAIL_LIMIT" -le 50 ] 2>/dev/null || SUBNET_FAIL_LIMIT=50
+    echolog "机房名额：每机房最多 ${ASN_SLOT_LIMIT} 个通过延迟的 IP（0=不限）；同网段连续失败淘汰阈值：${SUBNET_FAIL_LIMIT}（0=关闭，仅 IPv4 /24）"
 
     # 迭代收敛阈值：独立参数（iterate_converge_count），与下载实测候选数无关。
     # 候选收敛到 ≤ N 个即保存结果、该节点提前结束；下载实测仍按 download_test_count

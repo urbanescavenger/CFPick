@@ -5,9 +5,12 @@ Two stages, like the OpenWrt version:
 1. Latency screening: every candidate IP is written as the proxy server of a
    throw-away mihomo config, a private SOCKS port is started, and curl measures
    HTTP HEAD ``time_pretransfer`` (N probes, any failure discards the IP).
-2. Download test: after every worker has stopped probing, the N lowest-latency
-   IPs of each worker are downloaded serially through the same node, and the
-   best IP is chosen by measured throughput.
+   By default each ASN/datacenter keeps at most ``asn_slot_count`` passed IPs
+   (the rest of that ASN is skipped), and a /24 with ``subnet_fail_limit``
+   consecutive failed IPs is skipped as a whole (0 disables either rule).
+2. Download test: after every worker has stopped probing, the collected
+   candidates are downloaded serially through the same node, and the best IP
+   is chosen by measured throughput.
 
 Time-boxed iterative mode runs an independent convergence loop per node until
 the deadline or the pool shrinks to ``iterate_converge_count`` candidates.
@@ -16,6 +19,7 @@ online list.
 """
 
 import hashlib
+import ipaddress
 import os
 import re
 import shutil
@@ -692,6 +696,51 @@ class Engine:
             return 0, "丢包 %.2f > 上限 %.2f" % (loss, self.cfg["loss_max"])
         return 1, ""
 
+    # ── 每机房名额 / 同网段连续失败淘汰 ─────────────────────────────────
+    @staticmethod
+    def _subnet_key(ip):
+        """IPv4 的 /24 网段键；IPv6 返回空（不做网段淘汰，与 shell 版一致）。"""
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            return ""
+        if addr.version != 4:
+            return ""
+        octets = addr.packed
+        return "%d.%d.%d.0/24" % (octets[0], octets[1], octets[2])
+
+    def _asn_slot_limit(self):
+        return self.cfg.get("asn_slot_count", 3) or 0
+
+    def _subnet_fail_limit(self):
+        return self.cfg.get("subnet_fail_limit", 5) or 0
+
+    def _probe_skip_reason(self, ip, current_ip, asn_id, asn_passes, subnet_fails):
+        """返回非空表示该候选按机房名额/网段淘汰规则跳过，不启动探测。"""
+        if current_ip and ip == current_ip:
+            return ""
+        limit = self._subnet_fail_limit()
+        if limit > 0:
+            key = self._subnet_key(ip)
+            if key and subnet_fails.get(key, 0) >= limit:
+                return "网段连续%d次失败已淘汰" % limit
+        slots = self._asn_slot_limit()
+        if slots > 0 and asn_id and asn_passes.get(asn_id, 0) >= slots:
+            return "机房名额已满(%d)" % slots
+        return ""
+
+    def _note_probe_result(self, ip, keep, asn_id, asn_passes, subnet_fails):
+        """探测后更新每机房通过计数与 /24 连续失败计数。"""
+        limit = self._subnet_fail_limit()
+        key = self._subnet_key(ip) if limit > 0 else ""
+        if keep:
+            if key:
+                subnet_fails[key] = 0
+            if self._asn_slot_limit() > 0 and asn_id:
+                asn_passes[asn_id] = asn_passes.get(asn_id, 0) + 1
+        elif key:
+            subnet_fails[key] = subnet_fails.get(key, 0) + 1
+
     def _download_one(self, node, ip, tag, url=None):
         """Return speed in MB/s (0 on failure).  ``url`` overrides the CF source."""
         # 断网挂起：等网络恢复再继续下载实测；收到停止则本候选按失败处理。
@@ -793,6 +842,8 @@ class Engine:
         current_ip = self._current_best_ip(node)
         current_asn = self._asn_of(current_ip, learn=bool(current_ip))
         seen_asns = set()
+        asn_passes = {}
+        subnet_fails = {}
         # 记录收到有效响应的延迟，用于「阈值全灭」时给出诊断信息。
         responded = []
         probed = 0
@@ -803,11 +854,19 @@ class Engine:
                 break
             if not self._wait_for_download():
                 break
+            asn_id = (asn.lookup(ip) or {}).get("asn", "") or ""
+            skip = self._probe_skip_reason(ip, current_ip, asn_id,
+                                           asn_passes, subnet_fails)
+            if skip:
+                self.log.log("进度: 走节点测速 [%s] %d/%d (%d%%) - %s [跳过: %s]" % (
+                    node["name"], index, total, index * 100 // total, ip, skip))
+                continue
             probed = index
             keep, sent, recv, loss, avg, reason = self._probe_ip(
                 node, ip, "p%d-%d" % (index, int(time.time() * 1000) % 100000),
                 current_ip=current_ip, current_asn=current_asn,
                 seen_asns=seen_asns)
+            self._note_probe_result(ip, keep, asn_id, asn_passes, subnet_fails)
             if recv > 0 and avg > 0:
                 responded.append(avg)
             if keep:
@@ -872,6 +931,8 @@ class Engine:
             pass_rows = []
             probed = set()
             seen_asns = set()
+            asn_passes = {}
+            subnet_fails = {}
             total = len(ips)
             for index, ip in enumerate(ips, start=1):
                 if self.stop_event.is_set():
@@ -883,10 +944,18 @@ class Engine:
                 if not self._wait_for_download():
                     break
                 probed.add(ip)
+                asn_id = (asn.lookup(ip) or {}).get("asn", "") or ""
+                skip = self._probe_skip_reason(ip, current_ip, asn_id,
+                                               asn_passes, subnet_fails)
+                if skip:
+                    self.log.log("迭代: [%s] 第 %d 轮 %d/%d (%d%%) - %s [跳过: %s]" % (
+                        name, round_no, index, total, index * 100 // total, ip, skip))
+                    continue
                 keep, sent, recv, loss, avg, reason = self._probe_ip(
                     node, ip, "p%d-%d-%d" % (round_no, index, int(time.time() * 1000) % 100000),
                     current_ip=current_ip, current_asn=current_asn,
                     seen_asns=seen_asns)
+                self._note_probe_result(ip, keep, asn_id, asn_passes, subnet_fails)
                 if keep:
                     pass_rows.append(result.Row(ip=ip, sent=sent, recv=recv, loss=loss,
                                                 latency=avg, speed=0.0))
@@ -1036,7 +1105,14 @@ class Engine:
                 continue
             seen_ips.add(row.ip)
             merged.append(row)
-        count = max(self.cfg["download_count"], len(reps) + 1)
+        if self._asn_slot_limit() > 0:
+            # 每机房名额模式：延迟通过集已按机房封顶（默认每机房最多 3 个），
+            # 汇总名单整体进入一轮下载实测。
+            self.log.log("下载测速 [%s] 每机房名额模式：汇总名单 %d 个 IP 全部实测（每机房最多 %d 个）" % (
+                node["name"], len(merged), self._asn_slot_limit()))
+            count = len(merged)
+        else:
+            count = max(self.cfg["download_count"], len(reps) + 1)
         return merged, min(count, len(merged))
 
     def _download_phase(self, node, rows):

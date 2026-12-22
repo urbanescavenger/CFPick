@@ -2393,6 +2393,8 @@
 		set('test_count', g.node_test_count);
 		set('probe_timeout', g.node_test_timeout);
 		set('probes', g.node_test_probes);
+		set('asn_slot_count', g.asn_slot_count === '' || g.asn_slot_count == null ? 3 : g.asn_slot_count);
+		set('subnet_fail_limit', g.subnet_fail_limit === '' || g.subnet_fail_limit == null ? 5 : g.subnet_fail_limit);
 		set('max_workers', g.node_test_threads);
 		urlSelectSet('probe_url', g.node_test_url);
 		check('download_enabled', g.download_test_enabled);
@@ -2474,6 +2476,8 @@
 				node_test_count: integer('test_count', 30, 1, 100000),
 				node_test_timeout: integer('probe_timeout', 5, 1, 120),
 				node_test_probes: integer('probes', 3, 1, 5),
+				asn_slot_count: integer('asn_slot_count', 3, 0, 10),
+				subnet_fail_limit: integer('subnet_fail_limit', 5, 0, 50),
 				node_test_threads: integer('max_workers', 5, 0, 128),
 				download_test_enabled: check('download_enabled'),
 				download_test_count: integer('download_count', 5, 1, 10),
