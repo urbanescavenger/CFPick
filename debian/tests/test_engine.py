@@ -354,6 +354,40 @@ class DatacenterPreservationTests(unittest.TestCase):
                 current_ip="1.1.1.1", current_asn="AS1", seen_asns={"AS1"})
         self.assertEqual((keep, reason), (1, "当前最优同机房"))
 
+    def test_slot_mode_refines_top5_asns_only(self):
+        rows = []
+        asn_map = {}
+        for i in range(1, 8):
+            asn = "AS%d" % i
+            rep = "10.0.%d.1" % i
+            extra = "10.0.%d.2" % i
+            rows.append(self.row(rep, 10 + i * 0.01))
+            rows.append(self.row(extra, 20 + i * 0.01))
+            asn_map[rep] = asn
+            asn_map[extra] = asn
+        self.cfg["asn_slot_count"] = 3
+        self.cfg["download_count"] = 2
+        speeds = {"AS%d" % i: 10 - i for i in range(1, 8)}
+
+        def fake_download(_node, ip, _tag, url=None):
+            return speeds[asn_map[ip]]
+
+        with mock.patch.object(engine.Engine, "_current_best_ip", return_value=""), \
+             mock.patch.object(engine.asn, "lookup",
+                               side_effect=lambda ip: {"asn": asn_map[ip]}), \
+             mock.patch.object(engine.Engine, "_download_one",
+                               side_effect=fake_download) as download:
+            self.eng._download_phase(self.node, rows)
+        called = [call.args[1] for call in download.call_args_list]
+        # 7 个机房代表全部下载；只有 top-5 机房（AS1..AS5）的额外 IP 被补测。
+        self.assertEqual(len(called), 12)
+        for i in range(1, 6):
+            self.assertIn("10.0.%d.2" % i, called)
+        self.assertNotIn("10.0.6.2", called)
+        self.assertNotIn("10.0.7.2", called)
+        self.assertTrue(any("补测 top-5 机房其余通过 IP" in line
+                            for line in self.log.lines))
+
     def test_slot_mode_tests_all_latency_passed_rows(self):
         rows = [self.row("1.1.1.1", 10), self.row("1.1.1.2", 11),
                 self.row("1.1.1.3", 12), self.row("2.2.2.2", 13),

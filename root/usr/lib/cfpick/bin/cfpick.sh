@@ -2724,7 +2724,8 @@ nt_download_one_ip() {
 nt_download_phase() {
     local _W=$1 _rfile=$2 _Wn=$3 _cnt=$4 _durl=$5 _tmo=$6 _port=$7 _flag=$8 _fb=${9:-}
     local _rows="${_rfile}.rows" _out="${_rfile}.dl" _line _ip _spd _hdr
-    local _i=0 _n _tested=0 _failed=0 _best_ip='' _best_spd=0 _cur="" _curline="" _prevrow="" _first="" _rl="" _rip="" _ra="" _asn_seen="" _asn_reps="" _rep_count=0 _need=0 _best_label=""
+    local _i=0 _j=0 _n _tested=0 _failed=0 _best_ip='' _best_spd=0 _cur="" _curline="" _prevrow="" _first="" _rl="" _rip="" _ra="" _asn_seen="" _asn_reps="" _rep_count=0 _need=0 _best_label=""
+    local _core="${_rfile}.core" _test_file="" _topasns="${_rfile}.top5" _testedips="${_rfile}.tested" _stage2="${_rfile}.s2" _cnt2=0
     local _dltmp="${_rfile}.dlrows" _dllat="" _dlloss="" _dlasn="" _dlaname="" _dlcc="" _dlst="" _done_ts="" _run_ts="" _dllines=0
     # 供 nt_download_stage 判断该节点是否需要复测一轮；早退（没有候选行）不算失败。
     NT_DL_FAILED=0
@@ -2779,17 +2780,24 @@ nt_download_phase() {
     case "$_rep_count" in ''|*[!0-9]*) _rep_count=0 ;; esac
     if [ "$_rep_count" -gt 0 ]; then
         _first=$(sed -n '1p' "$_rows")
+        { printf '%s\n' "$_first" "$_asn_reps"; } | \
+            awk -F, 'NF>=7 && !seen[$1]++' > "$_core" 2>/dev/null
         { printf '%s\n' "$_first" "$_asn_reps"; cat "$_rows" 2>/dev/null; } | \
             awk -F, '!seen[$1]++' > "${_rows}.new" 2>/dev/null
         mv -f "${_rows}.new" "$_rows" 2>/dev/null
         _n=$(awk 'END{print NR+0}' "$_rows" 2>/dev/null)
         echolog "下载测速 [${_Wn}] 共 ${_rep_count} 个机房代表优先实测"
+    else
+        sed -n '1p' "$_rows" > "$_core" 2>/dev/null
     fi
+    _test_file="$_rows"
     if [ "${ASN_SLOT_LIMIT:-0}" -gt 0 ] 2>/dev/null; then
-        # 每机房名额模式：延迟通过集已按机房封顶（默认每机房最多 3 个），
-        # 汇总名单整体进入一轮下载实测。
-        _cnt=$_n
-        echolog "下载测速 [${_Wn}] 每机房名额模式：汇总名单 ${_cnt} 个 IP 全部实测（每机房最多 ${ASN_SLOT_LIMIT} 个）"
+        # 每机房名额模式：阶段 1 只测当前最优 + 每机房代表（core），再按代表
+        # 实测速度取 top-5 机房，补测这些机房剩余的通过 IP（每机房最多名额数个）。
+        _test_file="$_core"
+        _cnt=$(grep -c . "$_core" 2>/dev/null)
+        case "$_cnt" in ''|*[!0-9]*) _cnt=0 ;; esac
+        echolog "下载测速 [${_Wn}] 每机房名额模式：先测当前最优 + ${_rep_count} 个机房代表共 ${_cnt} 个，随后按代表速度补测 top-5 机房的其余通过 IP（每机房最多 ${ASN_SLOT_LIMIT} 个）"
     else
         [ "$_cnt" -ge 1 ] 2>/dev/null || _cnt=5
         _need=$((_rep_count + 1))
@@ -2855,8 +2863,81 @@ nt_download_phase() {
         else
             echo "$_line" >> "$_out"
         fi
-    done < "$_rows"
-    rm -f "$_rows"
+    done < "$_test_file"
+    if [ "${ASN_SLOT_LIMIT:-0}" -gt 0 ] 2>/dev/null; then
+        # 阶段 2：按阶段 1 机房代表的下载速度取 top-5 机房，补测其余通过 IP。
+        : > "$_topasns"; : > "$_testedips"; : > "$_stage2"
+        if [ -s "$_dltmp" ]; then
+            awk -F '\t' '($6+0)>0 && $7!="" { if (!($7 in b) || ($6+0)>b[$7]) b[$7]=$6+0 } END { for (a in b) print b[a] "\t" a }' \
+                "$_dltmp" | sort -rn | head -n 5 | cut -f2 > "$_topasns" 2>/dev/null
+            cut -f3 "$_dltmp" > "$_testedips" 2>/dev/null
+        fi
+        while IFS= read -r _line; do
+            [ -n "$_line" ] || continue
+            _ip="${_line%%,*}"
+            grep -qxF "$_ip" "$_testedips" 2>/dev/null && continue
+            _ra="$(asn_of_ip "$_ip")"
+            # 无 ASN 的 IP（如 IPv6 候选）无法按机房排名，保持原样全部补测。
+            if [ -z "$_ra" ] || grep -qxF "$_ra" "$_topasns" 2>/dev/null; then
+                printf '%s\n' "$_line" >> "$_stage2"
+            fi
+        done < "$_rows"
+        _cnt2=$(grep -c . "$_stage2" 2>/dev/null)
+        case "$_cnt2" in ''|*[!0-9]*) _cnt2=0 ;; esac
+        if [ "$_cnt2" -gt 0 ]; then
+            echolog "下载测速 [${_Wn}] 补测 top-5 机房其余通过 IP：${_cnt2} 个（机房: $(tr '\n' ' ' < "$_topasns" 2>/dev/null)）"
+            while IFS= read -r _line; do
+                [ -n "$_line" ] || continue
+                _j=$((_j + 1))
+                _i=$((_i + 1))
+                _ip="${_line%%,*}"
+                nt_download_one_ip "$_W" "$_ip" "$_durl" "$_tmo" "$_port" "${_flag}_${_i}"
+                _spd="$NT_DL_SPEED"
+                if [ "$(awk -v s="$_spd" 'BEGIN{print ((s+0)>0)?1:0}')" != "1" ] && \
+                   [ -n "$_fb" ] && [ "$_fb" != "$_durl" ]; then
+                    nt_download_one_ip "$_W" "$_ip" "$_fb" "$_tmo" "$_port" "${_flag}_${_i}_fb"
+                    _spd="$NT_DL_SPEED"
+                    if [ "$(awk -v s="$_spd" 'BEGIN{print ((s+0)>0)?1:0}')" = "1" ]; then
+                        echolog "下载测速 [${_Wn}] 补测 ${_j}/${_cnt2} - ${_ip} Ookla 失败，已回退备用源"
+                    fi
+                fi
+                log_size_guard
+                if [ "$(awk -v s="$_spd" 'BEGIN{print ((s+0)>0)?1:0}')" = "1" ]; then
+                    _tested=$((_tested + 1))
+                    if [ "$(awk -v a="$_spd" -v b="$_best_spd" 'BEGIN{print ((a+0)>(b+0))?1:0}')" = "1" ]; then
+                        _best_spd="$_spd"; _best_ip="$_ip"
+                    fi
+                    echo "$_line" | awk -F, -v OFS=, -v s="$_spd" '{$6=s; print}' >> "$_out"
+                    echolog "下载测速 [${_Wn}] 补测 ${_j}/${_cnt2} - ${_ip} 速度 ${_spd} MB/s [保留]"
+                else
+                    _failed=$((_failed + 1))
+                    echolog "下载测速 [${_Wn}] 补测 ${_j}/${_cnt2} - ${_ip} 下载失败 [丢弃]${NT_DL_DIAG:+（${NT_DL_DIAG}）}"
+                fi
+                _dllat=$(printf '%s' "$_line" | cut -d, -f5)
+                _dlloss=$(printf '%s' "$_line" | cut -d, -f4)
+                _dlasn="$(asn_of_ip "$_ip")"
+                _dlaname=""
+                [ -n "$_dlasn" ] && _dlaname="$(provider_name "$_dlasn")"
+                _dlcc="$(country_of_ip "$_ip")"
+                if [ "$(awk -v s="$_spd" 'BEGIN{print ((s+0)>0)?1:0}')" = "1" ]; then
+                    _dlst="ok"
+                    [ "$(awk -v s="$_spd" 'BEGIN{print ((s+0)<1)?1:0}')" = "1" ] && _dlst="slow"
+                else
+                    _dlst="fail"
+                fi
+                printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+                    "$_Wn" "$_W" "$_ip" "$_dllat" "$_dlloss" "$_spd" "$_dlasn" "$_dlaname" "$_dlcc" "$_dlst" \
+                    >> "$_dltmp" 2>/dev/null
+            done < "$_stage2"
+        fi
+        # 未测到的通过行按速度 0 追加到结果文件，与原流程一致。
+        if [ -s "$_dltmp" ]; then cut -f3 "$_dltmp" > "$_testedips" 2>/dev/null; fi
+        awk -F, 'FILENAME==ARGV[1]{t[$1]=1; next} NF>=7 && $1!="" && !($1 in t){print}' \
+            "$_testedips" "$_rows" >> "$_out" 2>/dev/null
+        rm -f "$_topasns" "$_testedips" "$_stage2"
+        _cnt=$_i
+    fi
+    rm -f "$_rows" "$_core"
 
     # 本轮下载明细落盘（只追加，按行数裁剪）。下载阶段都在 commit 锁内执行，
     # 因此这里不需要额外加锁；history.csv 继续只存每轮最优。

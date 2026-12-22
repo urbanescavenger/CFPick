@@ -1110,6 +1110,13 @@ class Engine:
                 node["name"], len(reps)))
         # Same order as the shell edition: current/lowest-latency row first,
         # then the datacenter representatives, then the remaining rows.
+        core = []
+        seen_core = set()
+        for row in [ordered[0]] + reps:
+            if row.ip in seen_core:
+                continue
+            seen_core.add(row.ip)
+            core.append(row)
         merged = []
         seen_ips = set()
         for row in [ordered[0]] + reps + ordered:
@@ -1118,11 +1125,12 @@ class Engine:
             seen_ips.add(row.ip)
             merged.append(row)
         if self._asn_slot_limit() > 0:
-            # 每机房名额模式：延迟通过集已按机房封顶（默认每机房最多 3 个），
-            # 汇总名单整体进入一轮下载实测。
-            self.log.log("下载测速 [%s] 每机房名额模式：汇总名单 %d 个 IP 全部实测（每机房最多 %d 个）" % (
-                node["name"], len(merged), self._asn_slot_limit()))
-            count = len(merged)
+            # 每机房名额模式：阶段 1 只测当前最优 + 每机房代表（core），
+            # 阶段 2 按代表实测速度取 top-5 机房补测其剩余通过 IP。
+            self.log.log("下载测速 [%s] 每机房名额模式：先测当前最优 + %d 个机房代表共 %d 个，"
+                         "随后按代表速度补测 top-5 机房的其余通过 IP（每机房最多 %d 个）" % (
+                             node["name"], len(reps), len(core), self._asn_slot_limit()))
+            count = len(core)
         else:
             count = max(self.cfg["download_count"], len(reps) + 1)
         return merged, min(count, len(merged))
@@ -1141,8 +1149,10 @@ class Engine:
         if not rows and not self._current_best_ip(node):
             return rows, 0, []
         ordered, count = self._download_candidates(node, rows)
-        tested = ordered[:count]
-        rest = ordered[count:]
+        slot_mode = self._asn_slot_limit() > 0
+        stage1 = ordered[:count]
+        rest_candidates = ordered[count:]
+        rest = rest_candidates
         kept = []
         details = []
         detail_by_ip = {}
@@ -1160,42 +1170,78 @@ class Engine:
             url = effective_url
             fallback_url = ""
             self.log.log("下载测速 [%s] 使用自定义下载 URL: %s" % (node["name"], url))
-        self.log.log("下载测速 [%s] 开始：对 %d 个 IP 实测下载（含当前最优 IP 与各机房代表；%s%s，单 IP 上限 %ds）" % (
-            node["name"], len(tested), url,
-            "，失败回退 CF" if fallback_url and url != fallback_url else "",
-            self.cfg["download_time"]))
-        for index, row in enumerate(tested, start=1):
-            if self.hard_stop:
-                self.log.log("收到终止信号，跳过剩余下载实测")
-                break
-            tag = "d%d-%d" % (index, int(time.time() * 1000) % 100000)
-            speed = self._download_one(node, row.ip, tag, url)
-            if speed <= 0 and fallback_url and url != fallback_url:
-                speed = self._download_one(node, row.ip, tag + "-cf", fallback_url)
+        if slot_mode:
+            self.log.log("下载测速 [%s] 开始：先测 %d 个（当前最优 + 各机房代表）；"
+                         "随后按代表速度补测 top-5 机房其余通过 IP（%s%s，单 IP 上限 %ds）" % (
+                             node["name"], len(stage1), url,
+                             "，失败回退 CF" if fallback_url and url != fallback_url else "",
+                             self.cfg["download_time"]))
+        else:
+            self.log.log("下载测速 [%s] 开始：对 %d 个 IP 实测下载（含当前最优 IP 与各机房代表；%s%s，单 IP 上限 %ds）" % (
+                node["name"], len(stage1), url,
+                "，失败回退 CF" if fallback_url and url != fallback_url else "",
+                self.cfg["download_time"]))
+
+        def run_stage(stage_rows, label):
+            for index, row in enumerate(stage_rows, start=1):
+                if self.hard_stop:
+                    self.log.log("收到终止信号，跳过剩余下载实测")
+                    break
+                tag = "d%d-%d" % (index, int(time.time() * 1000) % 100000)
+                speed = self._download_one(node, row.ip, tag, url)
+                if speed <= 0 and fallback_url and url != fallback_url:
+                    speed = self._download_one(node, row.ip, tag + "-cf", fallback_url)
+                    if speed > 0:
+                        self.log.log("下载测速 [%s] %s%d/%d - %s Ookla 失败，已回退 CF" % (
+                            node["name"], label, index, len(stage_rows), row.ip))
+                detail = {
+                    "node": node["name"],
+                    "node_id": node.get("id") or "",
+                    "ip": row.ip,
+                    "latency": row.latency,
+                    "loss": row.loss,
+                    "speed": speed if speed > 0 else 0.0,
+                    "status": "fail",
+                }
+                details.append(detail)
+                detail_by_ip[row.ip] = detail
                 if speed > 0:
-                    self.log.log("下载测速 [%s] %d/%d - %s Ookla 失败，已回退 CF" % (
-                        node["name"], index, len(tested), row.ip))
-            detail = {
-                "node": node["name"],
-                "node_id": node.get("id") or "",
-                "ip": row.ip,
-                "latency": row.latency,
-                "loss": row.loss,
-                "speed": speed if speed > 0 else 0.0,
-                "status": "fail",
-            }
-            details.append(detail)
-            detail_by_ip[row.ip] = detail
-            if speed > 0:
-                row.speed = speed
-                kept.append(row)
-                detail["status"] = "slow" if speed < 1 else "ok"
-                self.log.log("下载测速 [%s] %d/%d - %s 速度 %.2f MB/s [保留]" % (
-                    node["name"], index, len(tested), row.ip, speed))
-            else:
-                diag = ("（%s）" % self._dl_diag) if self._dl_diag else ""
-                self.log.log("下载测速 [%s] %d/%d - %s 下载失败 [丢弃]%s" % (
-                    node["name"], index, len(tested), row.ip, diag))
+                    row.speed = speed
+                    kept.append(row)
+                    detail["status"] = "slow" if speed < 1 else "ok"
+                    self.log.log("下载测速 [%s] %s%d/%d - %s 速度 %.2f MB/s [保留]" % (
+                        node["name"], label, index, len(stage_rows), row.ip, speed))
+                else:
+                    diag = ("（%s）" % self._dl_diag) if self._dl_diag else ""
+                    self.log.log("下载测速 [%s] %s%d/%d - %s 下载失败 [丢弃]%s" % (
+                        node["name"], label, index, len(stage_rows), row.ip, diag))
+
+        run_stage(stage1, "")
+        total_tested = len(stage1)
+        if slot_mode:
+            # 阶段 2：按机房代表实测速度取 top-5 机房，补测其剩余通过 IP；
+            # 无 ASN 的 IP（如 IPv6）无法按机房排名，保持原样全部补测。
+            asn_best = {}
+            for row in stage1:
+                if row.speed <= 0:
+                    continue
+                aid = (asn.lookup(row.ip) or {}).get("asn", "") or ""
+                if aid:
+                    asn_best[aid] = max(asn_best.get(aid, 0.0), row.speed)
+            top = sorted(asn_best, key=lambda aid: asn_best[aid], reverse=True)[:5]
+            stage2 = []
+            rest = []
+            for row in rest_candidates:
+                aid = (asn.lookup(row.ip) or {}).get("asn", "") or ""
+                if not aid or aid in top:
+                    stage2.append(row)
+                else:
+                    rest.append(row)
+            if stage2 and not self.hard_stop:
+                self.log.log("下载测速 [%s] 补测 top-5 机房其余通过 IP：%d 个（机房: %s）" % (
+                    node["name"], len(stage2), " ".join(top)))
+                run_stage(stage2, "补测 ")
+            total_tested = len(stage1) + len(stage2)
         if kept:
             self.fresh_nodes.add(node["name"])
             out = result.sort_rows(kept, "speed") + rest
@@ -1204,7 +1250,7 @@ class Engine:
             if detail:
                 detail["status"] = "best"
             self.log.log("下载测速 [%s] 完成：成功 %d/%d，最优 %s %.2f MB/s" % (
-                node["name"], len(kept), len(tested), best.ip, best.speed))
+                node["name"], len(kept), total_tested, best.ip, best.speed))
             return out, len(kept), details
         self.log.log("下载测速 [%s] 未取得任何有效速度，该节点本轮不视为有效结果" % node["name"])
         return ordered, 0, details
