@@ -223,6 +223,11 @@
 			button.disabled = !running || stopping;
 			button.textContent = stopping ? '停止中…' : '停止';
 		});
+		// 中断是强制停止：即使正在「停止中」也保持可用，用于卡住时兜底。
+		['#btn-interrupt', '#ov-btn-interrupt'].forEach((id) => {
+			const button = $(id);
+			if (button) button.disabled = !running;
+		});
 		['#btn-start', '#ov-btn-start', '#btn-retest', '#ov-btn-retest'].forEach((id) => {
 			const button = $(id);
 			if (button) button.disabled = running;
@@ -2921,6 +2926,16 @@
 		}
 	}
 
+	async function interruptTest() {
+		try {
+			const response = await api('/api/interrupt', { method: 'POST', body: {} });
+			toast(response.message || '已中断全部任务，沿用上次结果');
+			await pollStatus();
+		} catch (e) {
+			toast(e.message, true);
+		}
+	}
+
 	// ── init ────────────────────────────────────────────────────────────
 	async function loadAll() {
 		const results = await Promise.all([
@@ -2978,9 +2993,11 @@
 
 		$('#btn-start').addEventListener('click', () => startTest('start'));
 		$('#btn-stop').addEventListener('click', stopTest);
+		$('#btn-interrupt').addEventListener('click', interruptTest);
 		$('#btn-retest').addEventListener('click', () => startTest('retest'));
 		$('#ov-btn-start').addEventListener('click', () => startTest('start'));
 		$('#ov-btn-stop').addEventListener('click', stopTest);
+		$('#ov-btn-interrupt').addEventListener('click', interruptTest);
 		$('#ov-btn-retest').addEventListener('click', () => startTest('retest'));
 
 		$('#btn-add-node').addEventListener('click', () => {

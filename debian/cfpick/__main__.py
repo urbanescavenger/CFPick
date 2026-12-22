@@ -351,16 +351,16 @@ def cmd_monitor_retest(args):
         print("monitor-retest 需要 --node", file=sys.stderr)
         return 2
     first = engine.run("retest", node_names=[name], quick=True)
-    # Respect an explicit user stop instead of immediately starting the next
-    # pass after one was interrupted.
-    if lock.stop_requested():
+    # Respect an explicit user stop/interrupt instead of immediately starting
+    # the next pass after one was interrupted.
+    if lock.stop_requested() or lock.interrupt_requested(os.getpid()):
         return first
     second = engine.run("retest", node_names=[name])
     if second == 0:
         return 0
     # Both retest passes produced no fresh result (the current IP/candidates
     # are dead).  Third round: a normal test with refreshed candidates.
-    if lock.stop_requested():
+    if lock.stop_requested() or lock.interrupt_requested(os.getpid()):
         return second
     third = engine.run("retest", node_names=[name], refresh=True)
     return 0 if third == 0 else 1

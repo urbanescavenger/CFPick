@@ -1398,7 +1398,7 @@ function dispatch(req) {
 			pos: int(req.message.params.pos || 0)
 		}));
 	}
-	else if (action == 'start' || action == 'retest' || action == 'stop') {
+	else if (action == 'start' || action == 'retest' || action == 'stop' || action == 'interrupt') {
 		let body = body_json() || {};
 		let args = {};
 
@@ -1408,7 +1408,8 @@ function dispatch(req) {
 
 		send(req, ubus_call(
 			action == 'start' ? 'api_run_start'
-			: (action == 'retest' ? 'api_run_retest' : 'api_run_stop'), args));
+			: (action == 'retest' ? 'api_run_retest'
+				: (action == 'interrupt' ? 'api_run_interrupt' : 'api_run_stop')), args));
 	}
 	else if (action == 'standalone') {
 		// The standalone-core rpcd methods return their payload directly (they

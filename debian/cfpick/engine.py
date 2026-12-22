@@ -309,6 +309,15 @@ class Engine:
     def _start_stop_watcher(self):
         def watch():
             while not self._watcher_stop.wait(0.5):
+                if lock.interrupt_requested(os.getpid()):
+                    if not self.hard_stop:
+                        self.hard_stop = True
+                        self.stop_source = "interrupt"
+                        self.stop_event.set()
+                        lock.write_state(stop_requested=True, phase="stopping")
+                        self.log.log("收到中断请求：立即停止全部任务，不写回本次结果（沿用上次结果）")
+                        self.stop_all_cores()
+                    continue
                 if lock.stop_requested(os.getpid()) and not self.stop_event.is_set():
                     self.stop_source = "user"
                     self.stop_event.set()
@@ -1203,7 +1212,8 @@ class Engine:
     def _early_commit_node(self, node, rows):
         """单节点下载完成后立即归档历史并写该节点 DDNS，不等整个任务结束。"""
         name = node["name"]
-        if name in self.early_committed or name not in self.fresh_nodes or not rows:
+        if (self.hard_stop or name in self.early_committed
+                or name not in self.fresh_nodes or not rows):
             return
         ordered = result.sort_rows(rows, "speed")
         for row in ordered:
@@ -1559,9 +1569,17 @@ class Engine:
                 rows_by_node = self._run_workers(nodes, candidates)
                 # Download + write-back is globally serialized.  A run that
                 # already finished probing still waits here after a stop; it
-                # must complete its own download list.
-                if not lock.acquire_commit(self.log):
-                    self.log.log("未拿到下载锁，本次放弃（保留上一次结果）")
+                # must complete its own download list.  An interrupt aborts
+                # immediately and keeps the previous result.
+                if self.hard_stop:
+                    self.log.log("已中断：跳过下载实测与写回，沿用上次结果")
+                    ok = False
+                elif not lock.acquire_commit(self.log,
+                                             should_stop=lambda: self.hard_stop):
+                    if self.hard_stop:
+                        self.log.log("已中断：跳过下载实测与写回，沿用上次结果")
+                    else:
+                        self.log.log("未拿到下载锁，本次放弃（保留上一次结果）")
                     ok = False
                 else:
                     try:

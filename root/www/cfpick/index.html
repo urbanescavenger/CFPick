@@ -25,6 +25,7 @@
   <div class="actions">
     <button id="btn-start" class="btn primary" type="button">开始测速</button>
     <button id="btn-stop" class="btn danger" type="button" disabled>停止</button>
+    <button id="btn-interrupt" class="btn danger" type="button" disabled title="立即终止所有正在运行的测速任务，不写回本次结果、沿用上次结果">中断</button>
     <button id="btn-retest" class="btn" type="button">复测现有最优</button>
     <button id="btn-logout" class="btn small" type="button">退出</button>
   </div>
@@ -73,9 +74,10 @@
           <button id="ov-btn-start" type="button" class="btn primary">开始测速</button>
           <button id="ov-btn-retest" type="button" class="btn">复测现有最优</button>
           <button id="ov-btn-stop" type="button" class="btn danger">停止</button>
+          <button id="ov-btn-interrupt" type="button" class="btn danger" title="立即终止所有正在运行的测速任务，不写回本次结果、沿用上次结果">中断</button>
         </div>
       </div>
-      <p class="muted">开始/停止走脚本原有的单实例锁与协作式收尾；停止后仍会完成已通过 IP 的下载实测和写回。</p>
+      <p class="muted">开始/停止走脚本原有的单实例锁与协作式收尾；停止后仍会完成已通过 IP 的下载实测和写回。<b>中断</b>会立即终止所有正在运行的测速任务，不写回本次结果、沿用上次结果。</p>
     </div>
 
     <div class="card">

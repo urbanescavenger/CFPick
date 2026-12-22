@@ -516,6 +516,16 @@ class EarlyCommitTests(unittest.TestCase):
         self.assertEqual([r.ip for r in apply.call_args.args[2]], ["1.1.1.1"])
         self.assertIn("a", self.eng.early_committed)
 
+    def test_no_early_commit_after_interrupt(self):
+        self.eng.hard_stop = True
+        self.eng.fresh_nodes.add("a")
+        with mock.patch.object(engine.result, "append_history") as hist, \
+             mock.patch.object(engine.ddns, "apply") as apply:
+            self.eng._early_commit_node(self.node_a, self.rows_a)
+        hist.assert_not_called()
+        apply.assert_not_called()
+        self.assertNotIn("a", self.eng.early_committed)
+
     def test_commit_skips_early_committed_nodes(self):
         self.eng.fresh_nodes.update({"a", "b"})
         self.eng.early_committed.add("a")
