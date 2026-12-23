@@ -638,6 +638,21 @@ class RetestThresholdTests(unittest.TestCase):
         self.assertEqual((kept["node"], kept["ip"], kept["method"],
                           kept["status"]), ("a", "1.1.1.1", "keep", "ok"))
 
+    def test_current_best_ignores_wrong_address_family(self):
+        self.cfg["ip_lists"] = [
+            {"enabled": True, "regions": ["JP"], "port": 443,
+             "latency_max": 0}]
+        node = dict(self.node_a, ip_list="list1")
+        rows = [
+            result.Row(ip="2606:4700::9", node="a", node_id="id-a",
+                       latency=100, speed=12.0),
+            result.Row(ip="1.1.1.1", node="a", node_id="id-a",
+                       latency=200, speed=8.0),
+        ]
+        with mock.patch.object(engine.result, "read_result",
+                               return_value=(rows, "")):
+            self.assertEqual(self.eng._current_best_ip(node), "1.1.1.1")
+
     def test_threshold_zero_disables_gate(self):
         self.cfg["retest_threshold"] = 0
         with mock.patch.object(engine.Engine, "_download_one") as dl:

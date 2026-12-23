@@ -264,9 +264,15 @@ class Engine:
         return out
 
     def _current_best_ip(self, node):
-        """The IP this node currently publishes (best row of result.csv)."""
-        rows = self._node_result_rows(node)
-        return rows[0].ip if rows else ""
+        """The IP this node currently publishes (best row of result.csv).
+
+        按节点所属 IP 列表的地址族过滤：IPv4 节点忽略结果里残留的 IPv6 行
+        （反之亦然），避免跨族 IP 被当成当前最优一直沿用。
+        """
+        for row in self._node_result_rows(node):
+            if iplists.node_ip_allowed(self.cfg, node, row.ip):
+                return row.ip
+        return ""
 
     def _previous_row(self, node, ip):
         """Build a zero-speed row for ``ip`` from result.csv, if present."""
@@ -1166,7 +1172,8 @@ class Engine:
             if self.hard_stop:
                 remaining.append(node)
                 continue
-            rows = self._node_result_rows(node)
+            rows = [row for row in self._node_result_rows(node)
+                    if iplists.node_ip_allowed(self.cfg, node, row.ip)]
             cur_ip = rows[0].ip if rows else ""
             if not cur_ip:
                 remaining.append(node)

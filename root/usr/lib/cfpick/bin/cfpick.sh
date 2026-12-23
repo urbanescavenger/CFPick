@@ -1192,6 +1192,34 @@ retest_resolve_host() {
         /^Address( [0-9]+)?:/ && seen { print $NF }'
 }
 
+# 节点所属 IP 列表允许的地址族（用于复测候选与当前最优 IP 的跨族过滤）：
+# 列表勾了 V6 才允许 IPv6，列表含国家码/未限制才允许 IPv4；列表信息缺失时不过滤。
+# 参数: $1=nodeid $2=ip；返回 0 表示允许。
+retest_node_family() {
+    local _node="$1" _ip="$2" _n _regions _want6=0 _rest _is6=0
+    case "$_ip" in
+        *:*) _is6=1 ;;
+        *) _is6=0 ;;
+    esac
+    _n="$(resolve_node_list "$_node")"
+    if [ -z "$_n" ]; then
+        return 0
+    fi
+    eval "_regions=\${list${_n#list}_regions:-}"
+    if [ -z "$_regions" ]; then
+        return 0
+    fi
+    case " $(printf '%s' "$_regions" | tr '[:lower:]' '[:upper:]' | tr ',' ' ') " in
+        *" V6 "*) _want6=1 ;;
+    esac
+    _rest=$(printf '%s' "$_regions" | tr '[:lower:]' '[:upper:]' | sed 's/V6//g; s/[[:space:],]//g')
+    if [ "$_is6" = "1" ]; then
+        [ "$_want6" = "1" ]
+    else
+        [ -n "$_rest" ]
+    fi
+}
+
 # ── 复测现有最优 IP（retest 入口）─────────────────────────────
 # 不重新下载在线列表：候选 = 各节点当前 address + DDNS 域名当前解析的 IP
 # + 当前 result.csv 中该节点的行。用于对「已经优选出来的一小撮 IP」做一轮
@@ -1218,16 +1246,26 @@ build_retest_list_one() {
         ''|*[!0-9a-fA-F:.]*) ;;
         *) echo "$addr" >> "$tmp" ;;
     esac
-    # DDNS 节点：address 是域名，用域名当前解析出的 IP 当复测候选（即上次发布的 IP）
+    # DDNS 节点：address 是域名，用域名当前解析出的 IP 当复测候选（即上次发布的 IP）。
+    # 按节点列表的地址族过滤：IPv4 节点丢弃域名解析出的残留 AAAA，V6 节点丢弃 A。
     dom=$(nt_node_ddns_domain "$nodeid" 2>/dev/null)
     if [ -n "$dom" ] && [ "$(uci -q get cfpick.global.ddns_proxied 2>/dev/null)" != "1" ]; then
-        retest_resolve_host "$dom" >> "$tmp"
+        retest_resolve_host "$dom" 2>/dev/null | while IFS= read -r _rip; do
+            [ -n "$_rip" ] || continue
+            retest_node_family "$nodeid" "$_rip" && printf '%s\n' "$_rip"
+        done >> "$tmp"
     fi
     if [ -f "$IP_FILE" ] && [ -n "$remarks" ]; then
         sed -n '2,$p' "$IP_FILE" 2>/dev/null | grep -av '^#' | \
             awk -F, -v n="$remarks" -v id="$nodeid" \
                 'NF>=8 && $1!="" && ((NF>=9 && $9!="" && $9==id) || ((NF<9 || $9=="") && $8==n)) {print $1}' \
-            > "$rows" 2>/dev/null
+            > "${rows}.raw" 2>/dev/null
+        : > "$rows"
+        while IFS= read -r _rip; do
+            [ -n "$_rip" ] || continue
+            retest_node_family "$nodeid" "$_rip" && printf '%s\n' "$_rip" >> "$rows"
+        done < "${rows}.raw"
+        rm -f "${rows}.raw"
         # 复测也按机房控制：从上次结果（下载速度降序/延迟升序）里选出前 lim 个机房
         # （lim 复用「每节点候选数」设置，即 download_test_count）；IPv6/无 ASN 的
         # IP 按每个 IP 单独算一组。随后把这些机房的全部结果行加入复测候选。
@@ -2772,6 +2810,10 @@ nt_download_phase() {
     # 不在候选里），也排到最前/补一行，用真实吞吐决定去留。这样一次 448ms 的延迟
     # 抖动不会把稳定 5 MB/s 的 IP 换成一堆 0.26 MB/s 的备用 IP。
     _cur="$(monitor_result_ip "$_W")"
+    if [ -n "$_cur" ] && ! retest_node_family "$_W" "$_cur"; then
+        echolog "下载测速 [${_Wn}] 当前最优 IP ${_cur} 与节点地址族不匹配，忽略"
+        _cur=""
+    fi
     if [ -n "$_cur" ]; then
         _curline=$(awk -F, -v ip="$_cur" '$1==ip {print; exit}' "$_rows" 2>/dev/null)
         if [ -n "$_curline" ]; then
@@ -3084,6 +3126,10 @@ nt_retest_threshold_gate() {
         _total=$((_total + 1))
         _lbl="$(node_label "$_w")"
         _cur="$(monitor_result_ip "$_w")"
+        if [ -n "$_cur" ] && ! retest_node_family "$_w" "$_cur"; then
+            echolog "复测阈值 [${_lbl}]：当前最优 IP ${_cur} 与节点地址族不匹配，忽略并继续复测"
+            _cur=""
+        fi
         if [ -z "$_cur" ]; then
             echolog "复测阈值 [${_lbl}]：无当前最优 IP，继续复测"
             continue
