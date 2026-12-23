@@ -1189,6 +1189,16 @@ class Engine:
             if speed > threshold:
                 old = rows[0]
                 self.log.log("复测阈值 [%s]：超过阈值，跳过本次复测，沿用上次结果" % node["name"])
+                # 跳过的节点本次也做了下载实测，同样写入历史（用本次实测速度；
+                # 快速复测按原规则不写历史）。
+                if not self.quick:
+                    hist_row = result.Row(
+                        ip=cur_ip, sent=old.sent, recv=old.recv, loss=old.loss,
+                        latency=old.latency, speed=speed, region=old.region,
+                        node=node["name"], node_id=str(node.get("id") or ""))
+                    result.append_history([hist_row], result.now_text())
+                    self.log.log("提前归档 [%s]：当前最优 IP 超过复测阈值，写入历史（本次实测 %.2f MB/s）" % (
+                        node["name"], speed))
                 self.threshold_kept.append({
                     "node": node["name"],
                     "node_id": str(node.get("id") or ""),

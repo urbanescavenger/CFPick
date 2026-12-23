@@ -3146,13 +3146,29 @@ nt_retest_threshold_gate() {
         fi
         log_size_guard
         if [ "$(awk -v a="$_spd" -v b="$RETEST_THRESHOLD" 'BEGIN{print ((a+0)>(b+0))?1:0}')" = "1" ]; then
-            _old=$(sed -n '2,$p' "$IP_FILE" 2>/dev/null | grep -av '^#' | \
-                awk -F, -v n="$_lbl" -v id="$_w" 'NF>=8 && $1!="" && ((NF>=9 && $9!="" && $9==id) || ((NF<9 || $9=="") && $8==n)) {print $5 "|" $6; exit}')
-            _olat="${_old%%|*}"; _ospd="${_old#*|}"
+            _oldrow=$(sed -n '2,$p' "$IP_FILE" 2>/dev/null | grep -av '^#' | \
+                awk -F, -v n="$_lbl" -v id="$_w" -v ip="$_cur" \
+                    'NF>=8 && $1==ip && ((NF>=9 && $9!="" && $9==id) || ((NF<9 || $9=="") && $8==n)) {print; exit}')
+            _olat=$(printf '%s' "$_oldrow" | cut -d, -f5)
+            _ospd=$(printf '%s' "$_oldrow" | cut -d, -f6)
             case "$_olat" in ''|*[!0-9.]*) _olat=0 ;; esac
             case "$_ospd" in ''|*[!0-9.]*) _ospd=0 ;; esac
             echolog "复测阈值 [${_lbl}]：当前最优 IP ${_cur} 实测 ${_spd} MB/s > 阈值 ${RETEST_THRESHOLD} MB/s，跳过本次复测，沿用上次结果"
             _tasklog_detail "$_w" "$_lbl" ok "$_cur" "$_olat" "$_ospd" "keep"
+            # 跳过的节点本次也做了下载实测，同样写入历史（用本次实测速度；快速复测按原规则不写历史）。
+            if [ "${QUICK_RETEST:-0}" != "1" ]; then
+                _thrhist="${RUN_DIR}/thr_hist_${_w}"
+                {
+                    echo "# Speed test time: $(date +'%Y-%m-%d %H:%M:%S')"
+                    if [ -n "$_oldrow" ]; then
+                        printf '%s\n' "$_oldrow" | awk -F, -v OFS=, -v s="$_spd" 'NF>=8 && $1!="" {$6=s; print}'
+                    else
+                        printf '%s,0,0,0.00,%s,%s,,%s,%s\n' "$_cur" "$_olat" "$_spd" "$_lbl" "$_w"
+                    fi
+                } > "$_thrhist" 2>/dev/null
+                append_persistent_history "$_thrhist"
+                rm -f "$_thrhist"
+            fi
             _skipped="${_skipped}${_skipped:+ }$_w"
         else
             echolog "复测阈值 [${_lbl}]：当前最优 IP ${_cur} 实测 ${_spd} MB/s ≤ 阈值 ${RETEST_THRESHOLD} MB/s，继续复测"
