@@ -630,7 +630,9 @@ class RetestThresholdTests(unittest.TestCase):
                                return_value=("http://u", "")), \
              mock.patch.object(engine.Engine, "_download_one",
                                side_effect=download_one) as dl, \
-             mock.patch.object(engine.result, "append_history") as hist:
+             mock.patch.object(engine.result, "append_history") as hist, \
+             mock.patch.object(engine.asn, "enrich_rows"), \
+             mock.patch.object(engine.result, "append_downloads") as append_dl:
             remaining = self.eng._retest_threshold_gate([self.node_a, self.node_b])
         self.assertEqual([n["name"] for n in remaining], ["b"])
         self.assertEqual(dl.call_count, 2)
@@ -644,6 +646,11 @@ class RetestThresholdTests(unittest.TestCase):
         self.assertEqual(hist_row.ip, "1.1.1.1")
         self.assertEqual(hist_row.speed, 15.0)
         self.assertEqual(hist_row.node, "a")
+        # 同时写 downloads.tsv，让概览页的「各节点最优 IP」任务列表能看到这一轮。
+        self.assertEqual(append_dl.call_count, 1)
+        entry = append_dl.call_args.args[0][0]
+        self.assertEqual((entry["node"], entry["ip"], entry["speed"],
+                          entry["status"]), ("a", "1.1.1.1", 15.0, "best"))
 
     def test_quick_retest_threshold_skip_does_not_write_history(self):
         rows_a = [result.Row(ip="1.1.1.1", latency=100, speed=12.0)]
